@@ -73,6 +73,7 @@ final class EntityManager implements EntityManagerInterface
         private readonly HookDispatcher $hookDispatcher,
         private readonly CacheManagerInterface $cacheManager,
         private readonly ?LoggerInterface $logger = null,
+        private ?string $connectionName = null,
     ) {
         $this->oqlParser = new OqlParser();
 
@@ -278,25 +279,99 @@ final class EntityManager implements EntityManagerInterface
         $discovered = $discovery->discoverEntityClasses($this->entityDirectories);
 
         if (!empty($discovered)) {
-            $merged = array_unique(array_merge($this->entityClasses, $discovered));
-            $this->setEntityClasses($merged);
+            if ($this->connectionName !== null) {
+                $discovered = array_values(array_filter(
+                    $discovered,
+                    fn(string $fqcn): bool => $this->metadataReader->getClassMetadata($fqcn)->connection === $this->connectionName,
+                ));
+            }
+
+            if (!empty($discovered)) {
+                $merged = array_unique(array_merge($this->entityClasses, $discovered));
+                $this->setEntityClasses($merged);
+            }
         }
+    }
+
+    /**
+     * Sets the logical connection name this EntityManager is bound to.
+     * When set, entity discovery filters entities by #[Entity(connection: ...)]
+     * and operations reject entities bound to a different connection.
+     */
+    public function setConnectionName(?string $connectionName): void
+    {
+        $this->connectionName = $connectionName;
+    }
+
+    /**
+     * Returns the logical connection name this EntityManager is bound to, or null if unscoped.
+     */
+    public function getConnectionName(): ?string
+    {
+        return $this->connectionName;
+    }
+
+    /**
+     * Verifies that the entity class is allowed on this EntityManager's connection.
+     *
+     * @param class-string $entityClass
+     *
+     * @throws PersistenceException When this EntityManager is connection-scoped and the entity belongs to another connection.
+     */
+    private function assertEntityConnection(string $entityClass): \SybaseORM\Metadata\ClassMetadata
+    {
+        $metadata = $this->metadataReader->getClassMetadata($entityClass);
+
+        if ($this->connectionName !== null && $metadata->connection !== $this->connectionName) {
+            throw new PersistenceException(sprintf(
+                'Entity "%s" is bound to connection "%s", cannot be used with EntityManager for connection "%s".',
+                $entityClass,
+                $metadata->connection,
+                $this->connectionName,
+            ));
+        }
+
+        return $metadata;
     }
 
     public function persist(object $entity): void
     {
+        $metadata = $this->assertEntityConnection($entity::class);
+        if ($metadata->immutable) {
+            throw new PersistenceException(sprintf(
+                'Cannot persist immutable entity "%s".',
+                $entity::class,
+            ));
+        }
+
         $this->hookDispatcher->dispatch($entity, 'PrePersist');
         $this->unitOfWork->registerNew($entity);
     }
 
     public function remove(object $entity): void
     {
+        $metadata = $this->assertEntityConnection($entity::class);
+        if ($metadata->immutable) {
+            throw new PersistenceException(sprintf(
+                'Cannot remove immutable entity "%s".',
+                $entity::class,
+            ));
+        }
+
         $this->hookDispatcher->dispatch($entity, 'PreRemove');
         $this->unitOfWork->registerDeleted($entity);
     }
 
     public function restore(object $entity): void
     {
+        $metadata = $this->assertEntityConnection($entity::class);
+        if ($metadata->immutable) {
+            throw new PersistenceException(sprintf(
+                'Cannot restore immutable entity "%s".',
+                $entity::class,
+            ));
+        }
+
         // Add a pre-restore hook dispatch if it was defined, but we can reuse PrePersist
         // or just let the user know they can use hooks. We will just dispatch PrePersist for now
         // if they want to hook into restore, but ideally a PreRestore hook would be better.
@@ -311,6 +386,8 @@ final class EntityManager implements EntityManagerInterface
 
     public function find(string $entityClass, mixed $id): ?object
     {
+        $metadata = $this->assertEntityConnection($entityClass);
+
         // 1. Check IdentityMap (first-level cache)
         $entity = $this->identityMap->get($entityClass, $id);
         if ($entity !== null) {
@@ -326,8 +403,6 @@ final class EntityManager implements EntityManagerInterface
         }
 
         // 3. Build query
-        $metadata = $this->metadataReader->getClassMetadata($entityClass);
-
         if (is_array($id)) {
             // Composite key: validate keys match declared idFields
             $idColumns = $metadata->getIdColumns();
@@ -398,7 +473,7 @@ final class EntityManager implements EntityManagerInterface
 
     public function createQueryBuilder(string $entityClass): QueryBuilderInterface
     {
-        $metadata = $this->metadataReader->getClassMetadata($entityClass);
+        $metadata = $this->assertEntityConnection($entityClass);
 
         $qb = new QueryBuilder($this->dialect);
         $qb->from($metadata->getQualifiedTableName(), 'e');
@@ -633,6 +708,17 @@ final class EntityManager implements EntityManagerInterface
 
             if ($ast instanceof \SybaseORM\Query\AST\SelectStatement) {
                 throw new OqlParseException('executeUpdate() does not support SELECT statements. Use query() instead.');
+            }
+
+            $targetClass = $this->entityShortNameMap[$ast->entityName] ?? $ast->entityName;
+            if (class_exists($targetClass)) {
+                $targetMeta = $this->assertEntityConnection($targetClass);
+                if ($targetMeta->immutable) {
+                    throw new PersistenceException(sprintf(
+                        'Cannot execute update or delete on immutable entity "%s".',
+                        $targetClass,
+                    ));
+                }
             }
 
             if ($this->oqlTranslator === null) {
@@ -935,9 +1021,9 @@ final class EntityManager implements EntityManagerInterface
 
     public function getRepository(string $entityClass): EntityRepository
     {
-        if (!isset($this->repositories[$entityClass])) {
-            $metadata = $this->metadataReader->getClassMetadata($entityClass);
+        $metadata = $this->assertEntityConnection($entityClass);
 
+        if (!isset($this->repositories[$entityClass])) {
             if ($metadata->repositoryClass !== null) {
                 $this->repositories[$entityClass] = new ($metadata->repositoryClass)($this, $entityClass);
             } else {

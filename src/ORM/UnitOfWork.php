@@ -71,6 +71,14 @@ final class UnitOfWork implements UnitOfWorkInterface
 
     public function registerNew(object $entity): void
     {
+        $metadata = $this->metadataReader->getClassMetadata($entity::class);
+        if ($metadata->immutable) {
+            throw new PersistenceException(sprintf(
+                'Cannot persist immutable entity "%s".',
+                $entity::class,
+            ));
+        }
+
         // No registrar como nueva si ya está managed (tiene snapshot)
         if ($this->entitySnapshots->contains($entity)) {
             return;
@@ -86,12 +94,28 @@ final class UnitOfWork implements UnitOfWorkInterface
 
     public function registerDeleted(object $entity): void
     {
+        $metadata = $this->metadataReader->getClassMetadata($entity::class);
+        if ($metadata->immutable) {
+            throw new PersistenceException(sprintf(
+                'Cannot remove immutable entity "%s".',
+                $entity::class,
+            ));
+        }
+
         $this->deletedEntities->attach($entity);
         $this->restoredEntities->detach($entity);
     }
 
     public function registerRestored(object $entity): void
     {
+        $metadata = $this->metadataReader->getClassMetadata($entity::class);
+        if ($metadata->immutable) {
+            throw new PersistenceException(sprintf(
+                'Cannot restore immutable entity "%s".',
+                $entity::class,
+            ));
+        }
+
         $this->restoredEntities->attach($entity);
         $this->deletedEntities->detach($entity);
     }
@@ -110,6 +134,10 @@ final class UnitOfWork implements UnitOfWorkInterface
         }
 
         $metadata = $this->metadataReader->getClassMetadata($entity::class);
+        if ($metadata->immutable) {
+            return [];
+        }
+
         $snapshot = $this->entitySnapshots[$entity];
         $changeset = [];
 
@@ -451,13 +479,20 @@ final class UnitOfWork implements UnitOfWorkInterface
                 continue;
             }
 
+            $metadata = $this->metadataReader->getClassMetadata($entity::class);
+            if ($metadata->immutable) {
+                throw new PersistenceException(sprintf(
+                    'Cannot persist immutable entity "%s".',
+                    $entity::class,
+                ));
+            }
+
             // Validate entity data constraints (length, not-null, precision)
             $this->entityValidator?->validate($entity);
 
             // Validate #[UniqueEntity] constraints before INSERT
             $this->validateUniqueEntity($entity);
 
-            $metadata = $this->metadataReader->getClassMetadata($entity::class);
             $plan = $this->getInsertPlan($entity::class, $metadata);
 
             $values = [];
@@ -616,6 +651,13 @@ final class UnitOfWork implements UnitOfWorkInterface
     {
         foreach ($this->deletedEntities as $entity) {
             $metadata = $this->metadataReader->getClassMetadata($entity::class);
+            if ($metadata->immutable) {
+                throw new PersistenceException(sprintf(
+                    'Cannot remove immutable entity "%s".',
+                    $entity::class,
+                ));
+            }
+
             $idColumns = $metadata->getIdColumns();
 
             if (empty($idColumns)) {

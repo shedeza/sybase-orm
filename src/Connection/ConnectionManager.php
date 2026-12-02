@@ -124,6 +124,10 @@ class ConnectionManager implements ConnectionManagerInterface
 
     public function executeQuery(string $sql, array $params = []): \PDOStatement
     {
+        if ($this->readOnly) {
+            $this->assertReadOnlySql($sql);
+        }
+
         try {
             $pdo = $this->getConnection();
             [$sql, $params] = $this->expandArrayParams($sql, $params);
@@ -781,11 +785,43 @@ class ConnectionManager implements ConnectionManagerInterface
 
     /**
      * Returns true if this connection is configured as read-only.
-     * Read-only connections reject executeStatement() and beginTransaction().
+     * Read-only connections reject executeStatement(), beginTransaction(),
+     * and non-SELECT SQL passed to executeQuery().
      */
     public function isReadOnly(): bool
     {
         return $this->readOnly;
+    }
+
+    /**
+     * Ensures that a query executed on a read-only connection is strictly a read-only SELECT/WITH statement.
+     *
+     * @throws PersistenceException When a write, DDL, procedural, or multi-statement write SQL is detected.
+     */
+    private function assertReadOnlySql(string $sql): void
+    {
+        // Strip SQL comments and string literals so keywords inside data or comments do not affect analysis
+        $stripped = preg_replace(
+            '/--[^\r\n]*|\/\*[\s\S]*?\*\/|\'(?:\'\'|[^\'])*\'|"(?:""|[^"])*"/',
+            ' ',
+            $sql,
+        ) ?? $sql;
+
+        $isReadPrefix = preg_match('/^\s*\(*\s*(SELECT|WITH)\b/i', $stripped) === 1;
+        $hasSelectInto = preg_match('/\bINTO\b/i', $stripped) === 1;
+        $hasWritableCte = preg_match('/\)\s*(INSERT|UPDATE|DELETE|MERGE)\b/i', $stripped) === 1;
+        $hasMultiStatementWrite = preg_match(
+            '/;\s*(INSERT|UPDATE|DELETE|MERGE|TRUNCATE|DROP|ALTER|CREATE|EXEC|EXECUTE|GRANT|REVOKE|BEGIN|COMMIT|ROLLBACK|SAVE|SET|DBCC|WRITETEXT|UPDATETEXT|BULK)\b/i',
+            $stripped,
+        ) === 1;
+
+        if (!$isReadPrefix || $hasSelectInto || $hasWritableCte || $hasMultiStatementWrite) {
+            throw new PersistenceException(sprintf(
+                'Cannot execute write or non-SELECT operation on read-only connection "%s": %s',
+                $this->config['dbname'],
+                mb_substr(trim($sql), 0, 80),
+            ));
+        }
     }
 
     /**

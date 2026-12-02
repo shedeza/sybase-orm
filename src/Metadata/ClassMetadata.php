@@ -62,6 +62,7 @@ final class ClassMetadata
         /** @var array<int, array{expression: string, message: string|null, name: string|null}> */
         public readonly array $checkConstraints = [],
         public readonly ?string $rootEntityClass = null,
+        public readonly bool $immutable = false,
     ) {
         $this->softDeleteColumn = $softDeleteColumn;
         // Compute idFields and idField for backward compatibility

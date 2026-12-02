@@ -16,6 +16,7 @@ use SybaseORM\Attribute\Entity;
 use SybaseORM\Attribute\GeneratedValue;
 use SybaseORM\Attribute\HasLifecycleHooks;
 use SybaseORM\Attribute\Id;
+use SybaseORM\Attribute\Immutable;
 use SybaseORM\Attribute\InheritanceType;
 use SybaseORM\Attribute\JoinColumn;
 use SybaseORM\Attribute\JoinColumns;
@@ -197,6 +198,7 @@ final class MetadataReader implements MetadataReaderInterface
         $uniqueConstraints = $this->readUniqueConstraints($reflectionClass);
         $indexes = $this->readIndexes($reflectionClass);
         $checkConstraints = $this->readCheckConstraints($reflectionClass);
+        $isImmutable = $this->readImmutableMetadata($reflectionClass);
 
         $metadata = new ClassMetadata(
             entityClass: $entityClass,
@@ -217,6 +219,7 @@ final class MetadataReader implements MetadataReaderInterface
             indexes: $indexes,
             checkConstraints: $checkConstraints,
             rootEntityClass: $rootEntityClass,
+            immutable: $isImmutable,
         );
 
         // Validate metadata consistency
@@ -586,6 +589,24 @@ final class MetadataReader implements MetadataReaderInterface
         }
 
         return $hooks;
+    }
+
+    /**
+     * Checks whether the entity class (or an ancestor) is marked with #[Immutable].
+     *
+     * @param ReflectionClass<object> $reflectionClass
+     */
+    private function readImmutableMetadata(ReflectionClass $reflectionClass): bool
+    {
+        $current = $reflectionClass;
+        while ($current !== false) {
+            if ($current->getAttributes(Immutable::class) !== []) {
+                return true;
+            }
+            $current = $current->getParentClass();
+        }
+
+        return false;
     }
 
     /**

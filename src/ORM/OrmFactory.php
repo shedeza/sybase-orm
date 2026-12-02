@@ -153,6 +153,11 @@ final class OrmFactory
             $entityManager->setEntityClasses($config['entity_classes']);
         }
 
+        // Scope EntityManager to a logical connection name if provided
+        if (isset($config['connection_name']) && is_string($config['connection_name']) && $config['connection_name'] !== '') {
+            $entityManager->setConnectionName($config['connection_name']);
+        }
+
         // 6. Return EntityManagerInterface
         return $entityManager;
     }
