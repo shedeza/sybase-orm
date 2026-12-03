@@ -137,6 +137,11 @@ final class TypeCaster implements TypeCasterInterface
             return 'CONVERT(REAL, ' . $sqlExpr . ')';
         }
 
+        // pdo_dblib binds parameters as VARCHAR and Sybase ASE rejects implicit VARCHAR → TINYINT
+        if ($type === 'tinyint') {
+            return 'CONVERT(TINYINT, ' . $sqlExpr . ')';
+        }
+
         if (in_array($type, ['decimal', 'numeric'], true)) {
             return $sqlExpr; // Decimal values are already strings, no CONVERT needed
         }

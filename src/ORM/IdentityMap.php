@@ -94,6 +94,9 @@ final class IdentityMap implements IdentityMapInterface
         if (is_bool($value)) {
             return 'b:' . ($value ? '1' : '0');
         }
+        if ($value instanceof \DateTimeInterface) {
+            return 'd:' . $value->format('Y-m-d H:i:s.u');
+        }
 
         return 's:' . $value;
     }

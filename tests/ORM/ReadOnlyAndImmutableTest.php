@@ -47,6 +47,11 @@ final class ReadOnlyAndImmutableTest extends TestCase
             'SELECT * INTO tmp_emp FROM empleado',
             'WITH cte AS (SELECT id FROM empleado) DELETE FROM cte',
             'SELECT 1; DELETE FROM empleado',
+            'select 1 delete from empleado',
+            'select 1 exec sp_who',
+            'select 1 truncate table plaza',
+            'select 1 declare @x int',
+            'select 1 use master',
             "/* comment */ UPDATE empleado SET a = '1'",
             "-- comment\nDELETE FROM empleado",
         ];
@@ -208,6 +213,78 @@ final class ReadOnlyAndImmutableTest extends TestCase
         $this->expectException(PersistenceException::class);
         $this->expectExceptionMessage('bound to connection "rhbdd01"');
         $emDefault->getRepository(Rhbdd01EmpleadoEntity::class);
+    }
+
+    public function testReadOnlyConnectionBlocksRawGetConnection(): void
+    {
+        $cm = new ConnectionManager([
+            'dbname' => 'rhbdd01',
+            'read_only' => true,
+        ]);
+
+        $this->expectException(PersistenceException::class);
+        $this->expectExceptionMessage('Cannot access raw PDO connection on read-only connection "rhbdd01"');
+
+        $cm->getConnection();
+    }
+
+    public function testIdentityMapSupportsDateTimeInterfaceKeys(): void
+    {
+        $dt = new \DateTime('2026-12-02 10:15:30.123456');
+        $dtImmutable = new \DateTimeImmutable('2026-12-02 10:15:30.123456');
+
+        $this->assertSame('d:2026-12-02 10:15:30.123456', IdentityMap::typedValue($dt));
+        $this->assertSame('d:2026-12-02 10:15:30.123456', IdentityMap::typedValue($dtImmutable));
+
+        $key = IdentityMap::deriveKey(['empleadoCl' => 39424, 'iniSabaticFe' => $dt]);
+        $this->assertSame('i:39424|d:2026-12-02 10:15:30.123456', $key);
+
+        $map = new IdentityMap();
+        $entity = new MutableEmployeeEntity();
+        $map->put('Sabatico', ['empleadoCl' => 39424, 'iniSabaticFe' => $dt], $entity);
+        $this->assertSame($entity, $map->get('Sabatico', ['empleadoCl' => 39424, 'iniSabaticFe' => $dtImmutable]));
+    }
+
+    public function testUnitOfWorkInsertSucceedsWhenRowCountIsMinusOne(): void
+    {
+        $connMock = $this->createMock(ConnectionManagerInterface::class);
+        $connMock->method('isInTransaction')->willReturn(false);
+        $connMock->expects($this->once())->method('executeStatement')->willReturn(-1);
+
+        $uow = new UnitOfWork(
+            connectionManager: $connMock,
+            metadataReader: new MetadataReader(),
+            dialect: new SybaseDialect(),
+            typeCaster: new TypeCaster(),
+            identityMap: new IdentityMap(),
+        );
+
+        $entity = new MutableEmployeeEntity();
+        $entity->id = 10;
+
+        $uow->registerNew($entity);
+        $uow->commit();
+
+        $this->assertTrue($uow->isManaged($entity));
+    }
+
+    public function testTypeCasterWrapsTinyintWithConvert(): void
+    {
+        $caster = new TypeCaster();
+
+        $this->assertSame('CONVERT(TINYINT, ?)', $caster->getDatabaseValueSQL('?', 'tinyint'));
+        $this->assertSame('CONVERT(REAL, ?)', $caster->getDatabaseValueSQL('?', 'float'));
+        $this->assertSame('?', $caster->getDatabaseValueSQL('?', 'int'));
+    }
+
+    public function testImmutableAttributeIsAutoloadableViaPsr4(): void
+    {
+        $this->assertTrue(class_exists(Immutable::class));
+
+        $ref = new \ReflectionClass(ImmutableReportEntity::class);
+        $attrs = $ref->getAttributes(Immutable::class);
+        $this->assertCount(1, $attrs);
+        $this->assertInstanceOf(Immutable::class, $attrs[0]->newInstance());
     }
 
     private function createEntityManager(?string $connectionName = null): EntityManager

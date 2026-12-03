@@ -503,13 +503,7 @@ final class UnitOfWork implements UnitOfWorkInterface
                 $values[] = $this->typeCaster->toDatabaseValue($phpValue, $extractor['type']);
             }
 
-            $rowCount = $this->connectionManager->executeStatement($plan['sql'], $values);
-
-            if ($rowCount === -1) {
-                throw new PersistenceException(
-                    sprintf('Failed to insert entity %s: Sybase silently rejected the row (rowCount returned -1). Possible constraint violation (e.g., missing NOT NULL value).', get_class($entity))
-                );
-            }
+            $this->connectionManager->executeStatement($plan['sql'], $values);
 
             // Mark as inserted and remove from newEntities immediately
             $inserted->attach($entity);

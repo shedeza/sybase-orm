@@ -73,6 +73,23 @@ class ConnectionManager implements ConnectionManagerInterface
 
     public function getConnection(): \PDO
     {
+        if ($this->readOnly) {
+            throw new PersistenceException(sprintf(
+                'Cannot access raw PDO connection on read-only connection "%s". Use executeQuery() for read operations.',
+                $this->config['dbname'],
+            ));
+        }
+
+        return $this->getRawConnection();
+    }
+
+    /**
+     * Returns the underlying PDO instance, establishing it if needed.
+     * Internal methods use this directly so read-only queries can still run
+     * while external callers are blocked from bypassing read_only via getConnection().
+     */
+    private function getRawConnection(): \PDO
+    {
         if ($this->connection !== null) {
             return $this->connection;
         }
@@ -129,7 +146,7 @@ class ConnectionManager implements ConnectionManagerInterface
         }
 
         try {
-            $pdo = $this->getConnection();
+            $pdo = $this->getRawConnection();
             [$sql, $params] = $this->expandArrayParams($sql, $params);
 
             $this->instrumentation?->onQueryStart($sql, $params, $this->config['dbname']);
@@ -166,7 +183,7 @@ class ConnectionManager implements ConnectionManagerInterface
         }
 
         try {
-            $pdo = $this->getConnection();
+            $pdo = $this->getRawConnection();
             [$sql, $params] = $this->expandArrayParams($sql, $params);
 
             $this->instrumentation?->onQueryStart($sql, $params, $this->config['dbname']);
@@ -195,7 +212,7 @@ class ConnectionManager implements ConnectionManagerInterface
             );
         }
 
-        $pdo = $this->getConnection();
+        $pdo = $this->getRawConnection();
 
         try {
             $pdo->beginTransaction();
@@ -213,7 +230,7 @@ class ConnectionManager implements ConnectionManagerInterface
         }
 
         try {
-            $this->getConnection()->commit();
+            $this->getRawConnection()->commit();
             $this->inTransaction = false;
             $this->savepointStack = [];
             $this->instrumentation?->onTransactionCommit(0.0);
@@ -229,7 +246,7 @@ class ConnectionManager implements ConnectionManagerInterface
         }
 
         try {
-            $this->getConnection()->rollBack();
+            $this->getRawConnection()->rollBack();
             $this->inTransaction = false;
             $this->savepointStack = [];
             $this->instrumentation?->onTransactionRollback('explicit');
@@ -251,7 +268,7 @@ class ConnectionManager implements ConnectionManagerInterface
         }
 
         try {
-            $this->getConnection()->exec('SET TRANSACTION ISOLATION LEVEL ' . $normalized);
+            $this->getRawConnection()->exec('SET TRANSACTION ISOLATION LEVEL ' . $normalized);
         } catch (\PDOException $e) {
             $this->handlePdoException($e);
         }
@@ -279,7 +296,7 @@ class ConnectionManager implements ConnectionManagerInterface
         }
 
         $name = 'sp_' . (++$this->savepointCounter);
-        $this->getConnection()->exec('SAVE TRANSACTION ' . $name);
+        $this->getRawConnection()->exec('SAVE TRANSACTION ' . $name);
         $this->savepointStack[] = $name;
 
         return $name;
@@ -298,7 +315,7 @@ class ConnectionManager implements ConnectionManagerInterface
         }
 
         $this->validateSavepointName($name);
-        $this->getConnection()->exec('ROLLBACK TRANSACTION ' . $name);
+        $this->getRawConnection()->exec('ROLLBACK TRANSACTION ' . $name);
 
         // Remove this savepoint and any created after it from the stack
         $pos = array_search($name, $this->savepointStack, true);
@@ -654,7 +671,7 @@ class ConnectionManager implements ConnectionManagerInterface
     public function ping(): bool
     {
         try {
-            $this->getConnection()->exec('SELECT 1');
+            $this->getRawConnection()->exec('SELECT 1');
 
             return true;
         } catch (\Throwable) {
@@ -706,7 +723,7 @@ class ConnectionManager implements ConnectionManagerInterface
 
     public function getServerVersion(): string
     {
-        $pdo = $this->getConnection();
+        $pdo = $this->getRawConnection();
         $stmt = $this->getCachedStatement($pdo, 'SELECT @@version');
         $stmt->execute();
         $row = $stmt->fetch(\PDO::FETCH_NUM);
@@ -724,7 +741,11 @@ class ConnectionManager implements ConnectionManagerInterface
      */
     public function explain(string $sql, array $params = []): array
     {
-        $pdo = $this->getConnection();
+        if ($this->readOnly) {
+            $this->assertReadOnlySql($sql);
+        }
+
+        $pdo = $this->getRawConnection();
 
         try {
             $pdo->exec('SET SHOWPLAN ON');
@@ -800,22 +821,20 @@ class ConnectionManager implements ConnectionManagerInterface
      */
     private function assertReadOnlySql(string $sql): void
     {
-        // Strip SQL comments and string literals so keywords inside data or comments do not affect analysis
+        // Strip SQL comments, string literals, and bracketed identifiers so data/names do not affect analysis
         $stripped = preg_replace(
-            '/--[^\r\n]*|\/\*[\s\S]*?\*\/|\'(?:\'\'|[^\'])*\'|"(?:""|[^"])*"/',
+            '/--[^\r\n]*|\/\*[\s\S]*?\*\/|\'(?:\'\'|[^\'])*\'|"(?:""|[^"])*"|\[[^\]]*\]/',
             ' ',
             $sql,
         ) ?? $sql;
 
         $isReadPrefix = preg_match('/^\s*\(*\s*(SELECT|WITH)\b/i', $stripped) === 1;
-        $hasSelectInto = preg_match('/\bINTO\b/i', $stripped) === 1;
-        $hasWritableCte = preg_match('/\)\s*(INSERT|UPDATE|DELETE|MERGE)\b/i', $stripped) === 1;
-        $hasMultiStatementWrite = preg_match(
-            '/;\s*(INSERT|UPDATE|DELETE|MERGE|TRUNCATE|DROP|ALTER|CREATE|EXEC|EXECUTE|GRANT|REVOKE|BEGIN|COMMIT|ROLLBACK|SAVE|SET|DBCC|WRITETEXT|UPDATETEXT|BULK)\b/i',
+        $hasForbiddenKeyword = preg_match(
+            '/\b(INSERT|UPDATE|DELETE|MERGE|DROP|ALTER|CREATE|TRUNCATE|EXEC|EXECUTE|GRANT|REVOKE|INTO|WRITETEXT|UPDATETEXT|BULK|SET|DECLARE|BEGIN|COMMIT|ROLLBACK|SAVE|DBCC|USE|WAITFOR|SHUTDOWN|KILL)\b/i',
             $stripped,
         ) === 1;
 
-        if (!$isReadPrefix || $hasSelectInto || $hasWritableCte || $hasMultiStatementWrite) {
+        if (!$isReadPrefix || $hasForbiddenKeyword) {
             throw new PersistenceException(sprintf(
                 'Cannot execute write or non-SELECT operation on read-only connection "%s": %s',
                 $this->config['dbname'],
