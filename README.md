@@ -18,7 +18,7 @@ ORM puro en PHP para **Sybase ASE**, independiente de framework. Soporta mapeo d
 - Relaciones ManyToOne, OneToMany, OneToOne, ManyToMany con lazy/eager loading
 - Herencia de entidades completa (TPH con discriminador automático, resolución polimórfica y filtrado en repositorios, TPT, TPC)
 - Proxies con lazy loading e intercepción de métodos de jerarquías de herencia
-- Caché de dos niveles (memoria + Redis) con recuperación de circuito (circuit-breaker)
+- Caché de dos niveles (memoria + Valkey) con recuperación de circuito (circuit-breaker)
 - Sistema de migraciones integrado con deduplicación de tablas compartidas en TPH y columnas de subtipos
 - Preprocesamiento seguro de parámetros SQL con soporte completo de comillas dobles y secuencias de escape
 - Soft delete declarativo
@@ -273,12 +273,12 @@ $em = $registry->getManagerForEntity(Reporte::class);
 | `entity_classes` | `string[]` | `[]` | Clases de entidad explícitas |
 | `proxy_directory` | `string` | `sys_get_temp_dir() . '/sybase-orm-proxies'` | Directorio para proxies generados |
 | `metadata_cache_dir` | `string\|null` | `null` | Directorio de caché de metadatos |
-| `redis` | `array\|null` | `null` | Configuración de Redis para caché L2 (ver abajo) |
+| `valkey` | `array\|null` | `null` | Configuración de Valkey para caché L2 vía Predis (ver abajo) |
 | `second_level_cache` | `SecondLevelCacheInterface\|null` | `null` | Instancia de caché L2 ya configurada |
 | `file_permissions` | `int` | `0o666` | Permisos de archivos generados (proxies, cache) |
 | `directory_permissions` | `int` | `0o777` | Permisos de directorios generados |
 
-### Caché de segundo nivel (Redis)
+### Caché de segundo nivel (Valkey)
 
 Para activar el caché compartido entre requests:
 
@@ -286,7 +286,7 @@ Para activar el caché compartido entre requests:
 $em = OrmFactory::create([
     'connection' => $connectionConfig,
     'entity_directories' => [__DIR__ . '/src/Entity'],
-    'redis' => [
+    'valkey' => [
         'host' => '127.0.0.1',
         'port' => 6379,
         'password' => null,      // opcional
@@ -297,18 +297,21 @@ $em = OrmFactory::create([
 ]);
 ```
 
-O si ya tenés una instancia de Redis configurada:
+O si ya tenés una instancia de cliente Predis configurada para Valkey:
 
 ```php
-use SybaseORM\Cache\RedisCacheAdapter;
+use Predis\Client;
+use SybaseORM\Cache\ValkeyCacheAdapter;
 
-$redis = new \Redis();
-$redis->connect('127.0.0.1');
+$valkey = new Client([
+    'host' => '127.0.0.1',
+    'port' => 6379,
+]);
 
 $em = OrmFactory::create([
     'connection' => $connectionConfig,
     'entity_directories' => [__DIR__ . '/src/Entity'],
-    'second_level_cache' => new RedisCacheAdapter($redis),
+    'second_level_cache' => new ValkeyCacheAdapter($valkey),
 ]);
 ```
 

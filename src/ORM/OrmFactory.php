@@ -67,26 +67,27 @@ final class OrmFactory
         // Build second-level cache if configured
         $secondLevel = $config['second_level_cache'] ?? null;
 
-        if ($secondLevel === null && isset($config['redis'])) {
-            // Auto-create RedisCacheAdapter from redis config
-            $redisConfig = $config['redis'];
-            $redis = new \Redis();
-            $redis->connect(
-                $redisConfig['host'] ?? '127.0.0.1',
-                $redisConfig['port'] ?? 6379,
-                $redisConfig['timeout'] ?? 2.0,
-            );
+        if ($secondLevel === null && isset($config['valkey'])) {
+            // Auto-create ValkeyCacheAdapter from valkey config using Predis
+            $valkeyConfig = $config['valkey'];
+            $parameters = [
+                'scheme' => $valkeyConfig['scheme'] ?? 'tcp',
+                'host' => $valkeyConfig['host'] ?? '127.0.0.1',
+                'port' => (int) ($valkeyConfig['port'] ?? 6379),
+                'timeout' => (float) ($valkeyConfig['timeout'] ?? 2.0),
+            ];
 
-            if (isset($redisConfig['password']) && $redisConfig['password'] !== '') {
-                $redis->auth($redisConfig['password']);
+            if (isset($valkeyConfig['password']) && $valkeyConfig['password'] !== '') {
+                $parameters['password'] = $valkeyConfig['password'];
             }
 
-            if (isset($redisConfig['database'])) {
-                $redis->select((int) $redisConfig['database']);
+            if (isset($valkeyConfig['database'])) {
+                $parameters['database'] = (int) $valkeyConfig['database'];
             }
 
-            $prefix = $redisConfig['prefix'] ?? 'sybase_orm:';
-            $secondLevel = new \SybaseORM\Cache\RedisCacheAdapter($redis, $prefix);
+            $client = new \Predis\Client($parameters);
+            $prefix = $valkeyConfig['prefix'] ?? 'sybase_orm:';
+            $secondLevel = new \SybaseORM\Cache\ValkeyCacheAdapter($client, $prefix);
         }
 
         $cacheManager = new CacheManager(

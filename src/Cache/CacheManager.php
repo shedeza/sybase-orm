@@ -12,7 +12,7 @@ use SybaseORM\ORM\IdentityMapInterface;
  * Manages first-level (Identity Map) and optional second-level cache.
  *
  * First level: per-session Identity Map (always available).
- * Second level: shared cache adapter (e.g. Redis) with TTL support.
+ * Second level: shared cache adapter (e.g. Valkey) with TTL support.
  *
  * If the second-level adapter throws, the manager logs a warning and
  * falls back to first-level only.

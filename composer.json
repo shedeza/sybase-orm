@@ -6,7 +6,8 @@
     "require": {
         "php": "^8.1",
         "psr/log": "^2.0|^3.0",
-        "ext-pdo_dblib": "*"
+        "ext-pdo_dblib": "*",
+        "predis/predis": "^2.2"
     },
     "suggest": {
         "psr/event-dispatcher": "Required to bridge ORM lifecycle events with Symfony EventDispatcher via SymfonyEventDispatcherSubscriber"

@@ -4,38 +4,40 @@ declare(strict_types=1);
 
 namespace SybaseORM\Cache;
 
+use Predis\ClientInterface;
+
 /**
- * Second-level cache adapter backed by a Redis connection.
+ * Second-level cache adapter backed by a Valkey connection via Predis.
  *
- * Wraps a \Redis instance and serializes values using JSON for storage.
+ * Wraps a Predis\ClientInterface instance and serializes values using JSON for storage.
  * JSON is preferred over PHP serialize() to prevent PHP Object Injection
- * attacks if Redis is compromised.
+ * attacks if the cache server is compromised.
  */
-final class RedisCacheAdapter implements SecondLevelCacheInterface
+final class ValkeyCacheAdapter implements SecondLevelCacheInterface
 {
-    private \Redis $redis;
+    private ClientInterface $client;
     private string $prefix;
 
     /** @var list<class-string> Allowed classes for deserialization fallback */
     private array $allowedClasses;
 
     /**
-     * @param \Redis $redis Redis connection instance
+     * @param ClientInterface $client Predis client connected to Valkey
      * @param string $prefix Key prefix for namespacing
      * @param list<class-string> $allowedClasses Classes allowed during legacy unserialize fallback
      */
-    public function __construct(\Redis $redis, string $prefix = 'sybase_orm:', array $allowedClasses = [])
+    public function __construct(ClientInterface $client, string $prefix = 'sybase_orm:', array $allowedClasses = [])
     {
-        $this->redis = $redis;
+        $this->client = $client;
         $this->prefix = $prefix;
         $this->allowedClasses = $allowedClasses;
     }
 
     public function get(string $key): mixed
     {
-        $value = $this->redis->get($this->prefix . $key);
+        $value = $this->client->get($this->prefix . $key);
 
-        if ($value === false) {
+        if ($value === null) {
             return null;
         }
 
@@ -68,31 +70,37 @@ final class RedisCacheAdapter implements SecondLevelCacheInterface
         $prefixedKey = $this->prefix . $key;
 
         if ($ttl !== null) {
-            $this->redis->setex($prefixedKey, $ttl, $encoded);
+            $this->client->setex($prefixedKey, $ttl, $encoded);
         } else {
-            $this->redis->set($prefixedKey, $encoded);
+            $this->client->set($prefixedKey, $encoded);
         }
     }
 
     public function delete(string $key): void
     {
-        $this->redis->del($this->prefix . $key);
+        $this->client->del([$this->prefix . $key]);
     }
 
     public function has(string $key): bool
     {
-        return (bool) $this->redis->exists($this->prefix . $key);
+        return (bool) $this->client->exists($this->prefix . $key);
     }
 
     public function clear(): void
     {
         // Use SCAN to find and delete only keys with our prefix
-        $iterator = null;
+        $cursor = 0;
         do {
-            $keys = $this->redis->scan($iterator, $this->prefix . '*', 1000);
-            if ($keys !== false && count($keys) > 0) {
-                $this->redis->del(...$keys);
+            /** @var array{0: string|int, 1: list<string>} $result */
+            $result = $this->client->scan($cursor, [
+                'MATCH' => $this->prefix . '*',
+                'COUNT' => 1000,
+            ]);
+            $cursor = (int) $result[0];
+            $keys = $result[1];
+            if ($keys !== []) {
+                $this->client->del($keys);
             }
-        } while ($iterator > 0);
+        } while ($cursor !== 0);
     }
 }

@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace SybaseORM\Cache;
 
 /**
- * Interface for second-level cache adapters (Redis, Memcached, etc.).
+ * Interface for second-level cache adapters (Valkey, Memcached, etc.).
  */
 interface SecondLevelCacheInterface
 {
