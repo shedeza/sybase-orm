@@ -21,7 +21,7 @@ use SybaseORM\ORM\UnitOfWorkInterface;
  *
  * For persistent storage, extend this class and override `persistEntry()`.
  */
-class AuditSubscriber implements EventSubscriberInterface
+class AuditSubscriber implements ContextAwareEventSubscriberInterface
 {
     /** @var array<int, AuditEntry> */
     private array $entries = [];
@@ -42,10 +42,15 @@ class AuditSubscriber implements EventSubscriberInterface
 
     public function getSubscribedEvents(): array
     {
-        return ['PostPersist', 'PostUpdate', 'PostRemove'];
+        return ['PostPersist', 'PostUpdate', 'PostRemove', 'PostRestore'];
     }
 
     public function onEvent(object $entity, string $hookType): void
+    {
+        $this->onEventWithContext($entity, $hookType, new LifecycleEventContext());
+    }
+
+    public function onEventWithContext(object $entity, string $hookType, LifecycleEventContext $context): void
     {
         $reflection = new \ReflectionClass($entity);
         $attrs = $reflection->getAttributes(\SybaseORM\Attribute\Auditable::class);
@@ -58,6 +63,7 @@ class AuditSubscriber implements EventSubscriberInterface
             'PostPersist' => 'INSERT',
             'PostUpdate' => 'UPDATE',
             'PostRemove' => 'DELETE',
+            'PostRestore' => 'RESTORE',
             default => null,
         };
 
@@ -65,12 +71,12 @@ class AuditSubscriber implements EventSubscriberInterface
             return;
         }
 
-        $changeset = [];
-        if ($operation === 'UPDATE' && $this->unitOfWork !== null) {
+        $changeset = $context->changeset;
+        if ($changeset === [] && $operation === 'UPDATE' && $this->unitOfWork !== null) {
             $changeset = $this->unitOfWork->computeChangeset($entity);
         }
 
-        $entityId = $this->extractEntityId($entity);
+        $entityId = $context->entityId ?? $this->extractEntityId($entity);
 
         $entry = new AuditEntry(
             entityClass: $entity::class,
@@ -79,6 +85,7 @@ class AuditSubscriber implements EventSubscriberInterface
             changeset: $changeset,
             user: $this->currentUser,
             timestamp: new \DateTimeImmutable(),
+            connectionName: $context->connectionName,
         );
 
         $this->entries[] = $entry;
@@ -115,16 +122,24 @@ class AuditSubscriber implements EventSubscriberInterface
     private function extractEntityId(object $entity): mixed
     {
         $reflection = new \ReflectionClass($entity);
+        $ids = [];
 
         foreach ($reflection->getProperties() as $prop) {
             $idAttrs = $prop->getAttributes(\SybaseORM\Attribute\Id::class);
             if (!empty($idAttrs)) {
                 $prop->setAccessible(true);
-
-                return $prop->isInitialized($entity) ? $prop->getValue($entity) : null;
+                $ids[$prop->getName()] = $prop->isInitialized($entity) ? $prop->getValue($entity) : null;
             }
         }
 
-        return null;
+        if ($ids === []) {
+            return null;
+        }
+
+        if (count($ids) === 1) {
+            return reset($ids);
+        }
+
+        return $ids;
     }
 }

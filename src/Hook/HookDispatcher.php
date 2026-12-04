@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace SybaseORM\Hook;
 
+use Psr\Log\LoggerInterface;
 use SybaseORM\Metadata\MetadataReaderInterface;
 
 /**
@@ -16,19 +17,75 @@ use SybaseORM\Metadata\MetadataReaderInterface;
  */
 final class HookDispatcher
 {
-    /** @var EventSubscriberInterface[] */
+    public const FAILURE_POLICY_PROPAGATE = 'propagate';
+    public const FAILURE_POLICY_ISOLATE = 'isolate';
+
+    /** @var array<int, array{subscriber: EventSubscriberInterface, policy: string}> */
     private array $subscribers = [];
+
+    /** @var array<int, array{subscriber: FlushEventSubscriberInterface, policy: string}> */
+    private array $flushSubscribers = [];
 
     public function __construct(
         private readonly MetadataReaderInterface $metadataReader,
+        private ?LoggerInterface $logger = null,
+        private ?string $connectionName = null,
     ) {}
 
-    /**
-     * Registers an external event subscriber.
-     */
-    public function addSubscriber(EventSubscriberInterface $subscriber): void
+    public function setConnectionName(?string $connectionName): void
     {
-        $this->subscribers[] = $subscriber;
+        $this->connectionName = $connectionName;
+    }
+
+    public function getConnectionName(): ?string
+    {
+        return $this->connectionName;
+    }
+
+    public function setLogger(?LoggerInterface $logger): void
+    {
+        $this->logger = $logger;
+    }
+
+    /**
+     * Registers an external event subscriber with an optional failure policy.
+     *
+     * @param string $failurePolicy 'propagate' (default, aborts flush on exception) or 'isolate' (logs and continues).
+     *
+     * @throws \InvalidArgumentException When $failurePolicy is not 'propagate' or 'isolate'.
+     */
+    public function addSubscriber(
+        EventSubscriberInterface $subscriber,
+        string $failurePolicy = self::FAILURE_POLICY_PROPAGATE,
+    ): void {
+        $this->assertValidFailurePolicy($failurePolicy);
+        $this->subscribers[] = [
+            'subscriber' => $subscriber,
+            'policy' => $failurePolicy,
+        ];
+
+        if ($subscriber instanceof FlushEventSubscriberInterface) {
+            $this->flushSubscribers[] = [
+                'subscriber' => $subscriber,
+                'policy' => $failurePolicy,
+            ];
+        }
+    }
+
+    /**
+     * Registers a flush-level subscriber (PostFlush / OnRollback).
+     *
+     * @param string $failurePolicy 'propagate' or 'isolate'.
+     */
+    public function addFlushSubscriber(
+        FlushEventSubscriberInterface $subscriber,
+        string $failurePolicy = self::FAILURE_POLICY_PROPAGATE,
+    ): void {
+        $this->assertValidFailurePolicy($failurePolicy);
+        $this->flushSubscribers[] = [
+            'subscriber' => $subscriber,
+            'policy' => $failurePolicy,
+        ];
     }
 
     /**
@@ -38,7 +95,10 @@ final class HookDispatcher
      */
     public function getSubscribers(): array
     {
-        return $this->subscribers;
+        return array_map(
+            static fn(array $entry): EventSubscriberInterface => $entry['subscriber'],
+            $this->subscribers,
+        );
     }
 
     /** @var string[] Valid lifecycle hook type names */
@@ -49,6 +109,7 @@ final class HookDispatcher
         'PostUpdate',
         'PreRemove',
         'PostRemove',
+        'PostRestore',
     ];
 
     /**
@@ -71,7 +132,7 @@ final class HookDispatcher
      * @throws \RuntimeException If a hook method does not exist on the entity.
      * @throws \Throwable Re-throws any exception raised by a hook method.
      */
-    public function dispatch(object $entity, string $hookType): void
+    public function dispatch(object $entity, string $hookType, ?LifecycleEventContext $context = null): void
     {
         $metadata = $this->metadataReader->getClassMetadata($entity::class);
 
@@ -96,11 +157,89 @@ final class HookDispatcher
         // 2. Dispatch entity listeners (external classes via #[EntityListener])
         $this->dispatchEntityListeners($entity, $hookType);
 
+        $resolvedContext = $context === null
+            ? new LifecycleEventContext(connectionName: $this->connectionName)
+            : ($context->connectionName === null && $this->connectionName !== null
+                ? new LifecycleEventContext($context->changeset, $context->entityId, $this->connectionName)
+                : $context);
+
         // 3. Notify external subscribers
-        foreach ($this->subscribers as $subscriber) {
-            if (in_array($hookType, $subscriber->getSubscribedEvents(), true)) {
-                $subscriber->onEvent($entity, $hookType);
+        foreach ($this->subscribers as $entry) {
+            $subscriber = $entry['subscriber'];
+            if (!in_array($hookType, $subscriber->getSubscribedEvents(), true)) {
+                continue;
             }
+
+            try {
+                if ($subscriber instanceof ContextAwareEventSubscriberInterface) {
+                    $subscriber->onEventWithContext($entity, $hookType, $resolvedContext);
+                } else {
+                    $subscriber->onEvent($entity, $hookType);
+                }
+            } catch (\Throwable $e) {
+                if ($entry['policy'] === self::FAILURE_POLICY_ISOLATE) {
+                    $this->logger?->error('Isolated lifecycle subscriber failure', [
+                        'subscriber' => $subscriber::class,
+                        'hook' => $hookType,
+                        'entity' => $entity::class,
+                        'exception' => $e->getMessage(),
+                    ]);
+                    continue;
+                }
+
+                throw $e;
+            }
+        }
+    }
+
+    /**
+     * Dispatches a flush-level event (PostFlush or OnRollback) to registered flush subscribers.
+     */
+    public function dispatchFlush(FlushEvent $event): void
+    {
+        $resolvedEvent = ($event->connectionName === null && $this->connectionName !== null)
+            ? new FlushEvent(
+                $event->eventType,
+                $event->operations,
+                $this->connectionName,
+                $event->ownTransaction,
+                $event->exception,
+            )
+            : $event;
+
+        foreach ($this->flushSubscribers as $entry) {
+            $subscriber = $entry['subscriber'];
+
+            try {
+                if ($resolvedEvent->eventType === FlushEvent::POST_FLUSH) {
+                    $subscriber->onPostFlush($resolvedEvent);
+                } elseif ($resolvedEvent->eventType === FlushEvent::ON_ROLLBACK) {
+                    $subscriber->onRollback($resolvedEvent);
+                }
+            } catch (\Throwable $e) {
+                if ($entry['policy'] === self::FAILURE_POLICY_ISOLATE) {
+                    $this->logger?->error('Isolated flush subscriber failure', [
+                        'subscriber' => $subscriber::class,
+                        'event' => $resolvedEvent->eventType,
+                        'exception' => $e->getMessage(),
+                    ]);
+                    continue;
+                }
+
+                throw $e;
+            }
+        }
+    }
+
+    private function assertValidFailurePolicy(string $failurePolicy): void
+    {
+        if (!in_array($failurePolicy, [self::FAILURE_POLICY_PROPAGATE, self::FAILURE_POLICY_ISOLATE], true)) {
+            throw new \InvalidArgumentException(sprintf(
+                'Invalid failure policy "%s". Expected "%s" or "%s".',
+                $failurePolicy,
+                self::FAILURE_POLICY_PROPAGATE,
+                self::FAILURE_POLICY_ISOLATE,
+            ));
         }
     }
 

@@ -7,7 +7,9 @@ namespace SybaseORM\ORM;
 use SybaseORM\Connection\ConnectionManagerInterface;
 use SybaseORM\Dialect\DialectInterface;
 use SybaseORM\Exception\PersistenceException;
+use SybaseORM\Hook\FlushEvent;
 use SybaseORM\Hook\HookDispatcher;
+use SybaseORM\Hook\LifecycleEventContext;
 use SybaseORM\Metadata\ClassMetadata;
 use SybaseORM\Metadata\ColumnMetadata;
 use SybaseORM\Metadata\MetadataReaderInterface;
@@ -37,6 +39,19 @@ final class UnitOfWork implements UnitOfWorkInterface
 
     /** @var \SplObjectStorage<object, true> Entities that have been inserted in any commit — prevents re-insertion */
     private \SplObjectStorage $insertedEntities;
+
+    /**
+     * Operations recorded during the current commit() for PostFlush / OnRollback events.
+     *
+     * @var array<int, array{
+     *     entity: object,
+     *     entityClass: class-string,
+     *     operation: string,
+     *     entityId: mixed,
+     *     changeset: array<string, array{old: mixed, new: mixed}>
+     * }>
+     */
+    private array $pendingFlushOperations = [];
 
     /** @var array<string, array<string, \ReflectionProperty>> Caché de ReflectionProperty por clase y propiedad */
     private array $reflectionCache = [];
@@ -159,6 +174,7 @@ final class UnitOfWork implements UnitOfWorkInterface
     public function commit(): void
     {
         $ownTransaction = !$this->connectionManager->isInTransaction();
+        $this->pendingFlushOperations = [];
 
         try {
             if ($ownTransaction) {
@@ -197,20 +213,37 @@ final class UnitOfWork implements UnitOfWorkInterface
             }
 
             // Clear tracked changes after successful commit
+            $operations = $this->pendingFlushOperations;
+            $this->pendingFlushOperations = [];
             $this->newEntities = new \SplObjectStorage();
             $this->deletedEntities = new \SplObjectStorage();
             $this->restoredEntities = new \SplObjectStorage();
             $this->insertedEntities = new \SplObjectStorage();
+
+            $this->hookDispatcher?->dispatchFlush(new FlushEvent(
+                eventType: FlushEvent::POST_FLUSH,
+                operations: $operations,
+                connectionName: $this->hookDispatcher->getConnectionName(),
+                ownTransaction: $ownTransaction,
+            ));
         } catch (PersistenceException $e) {
+            $operations = $this->pendingFlushOperations;
+            $this->pendingFlushOperations = [];
             if ($ownTransaction) {
                 $this->safeRollback();
             }
 
+            $this->dispatchRollbackEvent($operations, $ownTransaction, $e);
+
             throw $e;
         } catch (\Throwable $e) {
+            $operations = $this->pendingFlushOperations;
+            $this->pendingFlushOperations = [];
             if ($ownTransaction) {
                 $this->safeRollback();
             }
+
+            $this->dispatchRollbackEvent($operations, $ownTransaction, $e);
 
             throw new PersistenceException(
                 'Flush failed: ' . $e->getMessage(),
@@ -550,8 +583,16 @@ final class UnitOfWork implements UnitOfWorkInterface
             // Take snapshot after insert so entity is now "clean"
             $this->registerClean($entity);
 
-            // Dispatch PostPersist hook
-            $this->hookDispatcher?->dispatch($entity, 'PostPersist');
+            $entityId = $this->extractEntityId($entity, $metadata);
+            $insertChangeset = $this->buildFullStateChangeset($entity, $metadata, isDelete: false);
+            $this->recordFlushOperation($entity, 'INSERT', $entityId, $insertChangeset);
+
+            // Dispatch PostPersist hook with full context
+            $this->hookDispatcher?->dispatch($entity, 'PostPersist', new LifecycleEventContext(
+                changeset: $insertChangeset,
+                entityId: $entityId,
+                connectionName: $this->hookDispatcher->getConnectionName(),
+            ));
         }
     }
 
@@ -629,11 +670,18 @@ final class UnitOfWork implements UnitOfWorkInterface
 
             $this->connectionManager->executeStatement($sql, $updateValues);
 
+            $entityId = $this->extractEntityId($entity, $metadata);
+            $this->recordFlushOperation($entity, 'UPDATE', $entityId, $changeset);
+
             // Update snapshot after successful update
             $this->registerClean($entity);
 
-            // Dispatch PostUpdate hook
-            $this->hookDispatcher?->dispatch($entity, 'PostUpdate');
+            // Dispatch PostUpdate hook with the pre-update changeset preserved
+            $this->hookDispatcher?->dispatch($entity, 'PostUpdate', new LifecycleEventContext(
+                changeset: $changeset,
+                entityId: $entityId,
+                connectionName: $this->hookDispatcher->getConnectionName(),
+            ));
         }
     }
 
@@ -679,6 +727,9 @@ final class UnitOfWork implements UnitOfWorkInterface
                 $sql = $this->dialect->generateDelete($metadata->getQualifiedTableName(), $whereClause);
             }
 
+            $deleteChangeset = $this->buildFullStateChangeset($entity, $metadata, isDelete: true);
+            $entityId = $this->extractEntityId($entity, $metadata);
+
             $this->connectionManager->executeStatement($sql, $whereValues);
 
             // Remove from identity map
@@ -700,8 +751,14 @@ final class UnitOfWork implements UnitOfWorkInterface
                 $this->entitySnapshots->detach($entity);
             }
 
-            // Dispatch PostRemove hook
-            $this->hookDispatcher?->dispatch($entity, 'PostRemove');
+            $this->recordFlushOperation($entity, 'DELETE', $entityId, $deleteChangeset);
+
+            // Dispatch PostRemove hook with deleted row state
+            $this->hookDispatcher?->dispatch($entity, 'PostRemove', new LifecycleEventContext(
+                changeset: $deleteChangeset,
+                entityId: $entityId,
+                connectionName: $this->hookDispatcher->getConnectionName(),
+            ));
         }
     }
 
@@ -1044,7 +1101,99 @@ final class UnitOfWork implements UnitOfWorkInterface
             );
 
             $this->connectionManager->executeStatement($sql, $whereValues);
+
+            $entityId = $this->extractEntityId($entity, $metadata);
+            $this->recordFlushOperation($entity, 'RESTORE', $entityId, []);
+            $this->hookDispatcher?->dispatch($entity, 'PostRestore', new LifecycleEventContext(
+                changeset: [],
+                entityId: $entityId,
+                connectionName: $this->hookDispatcher->getConnectionName(),
+            ));
         }
+    }
+
+    /**
+     * @param array<int, array{
+     *     entity: object,
+     *     entityClass: class-string,
+     *     operation: string,
+     *     entityId: mixed,
+     *     changeset: array<string, array{old: mixed, new: mixed}>
+     * }> $operations
+     */
+    private function dispatchRollbackEvent(array $operations, bool $ownTransaction, \Throwable $exception): void
+    {
+        if ($this->hookDispatcher === null) {
+            return;
+        }
+
+        try {
+            $this->hookDispatcher->dispatchFlush(new FlushEvent(
+                eventType: FlushEvent::ON_ROLLBACK,
+                operations: $operations,
+                connectionName: $this->hookDispatcher->getConnectionName(),
+                ownTransaction: $ownTransaction,
+                exception: $exception,
+            ));
+        } catch (\Throwable) {
+            // Preserve the original flush exception
+        }
+    }
+
+    /**
+     * @param array<string, array{old: mixed, new: mixed}> $changeset
+     */
+    private function recordFlushOperation(object $entity, string $operation, mixed $entityId, array $changeset): void
+    {
+        $this->pendingFlushOperations[] = [
+            'entity' => $entity,
+            'entityClass' => $entity::class,
+            'operation' => $operation,
+            'entityId' => $entityId,
+            'changeset' => $changeset,
+        ];
+    }
+
+    private function extractEntityId(object $entity, ClassMetadata $metadata): mixed
+    {
+        $idColumns = $metadata->getIdColumns();
+        if (empty($idColumns)) {
+            return null;
+        }
+
+        if (count($idColumns) === 1) {
+            return $this->getEntityPropertyValue($entity, $idColumns[0]->propertyName);
+        }
+
+        $compositeId = [];
+        foreach ($idColumns as $idCol) {
+            $compositeId[$idCol->propertyName] = $this->getEntityPropertyValue($entity, $idCol->propertyName);
+        }
+
+        return $compositeId;
+    }
+
+    /**
+     * @return array<string, array{old: mixed, new: mixed}>
+     */
+    private function buildFullStateChangeset(object $entity, ClassMetadata $metadata, bool $isDelete): array
+    {
+        $snapshot = ($isDelete && $this->entitySnapshots->contains($entity))
+            ? $this->entitySnapshots[$entity]
+            : null;
+
+        $changeset = [];
+        foreach ($metadata->columns as $column) {
+            $value = $snapshot !== null
+                ? ($snapshot[$column->propertyName] ?? null)
+                : $this->getEntityPropertyValue($entity, $column->propertyName);
+
+            $changeset[$column->propertyName] = $isDelete
+                ? ['old' => $value, 'new' => null]
+                : ['old' => null, 'new' => $value];
+        }
+
+        return $changeset;
     }
 
     /**

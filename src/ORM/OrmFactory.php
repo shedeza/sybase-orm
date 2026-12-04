@@ -94,8 +94,14 @@ final class OrmFactory
             secondLevel: $secondLevel instanceof \SybaseORM\Cache\SecondLevelCacheInterface ? $secondLevel : null,
             logger: $logger,
         );
+        $connectionName = (isset($config['connection_name']) && is_string($config['connection_name']) && $config['connection_name'] !== '')
+            ? $config['connection_name']
+            : null;
+
         $hookDispatcher = new HookDispatcher(
             metadataReader: $metadataReader,
+            logger: $logger,
+            connectionName: $connectionName,
         );
 
         // 4. Instantiate UnitOfWork, Hydrator, InheritanceHandler

@@ -83,6 +83,10 @@ final class EntityManager implements EntityManagerInterface
             $this->hydrator->setConnectionManager($this->connectionManager);
             $this->hydrator->setEntityManager($this);
         }
+
+        if ($this->connectionName !== null) {
+            $this->hookDispatcher->setConnectionName($this->connectionName);
+        }
     }
 
     /**
@@ -301,6 +305,7 @@ final class EntityManager implements EntityManagerInterface
     public function setConnectionName(?string $connectionName): void
     {
         $this->connectionName = $connectionName;
+        $this->hookDispatcher->setConnectionName($connectionName);
     }
 
     /**

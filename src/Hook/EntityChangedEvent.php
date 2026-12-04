@@ -22,9 +22,15 @@ namespace SybaseORM\Hook;
  */
 final class EntityChangedEvent
 {
+    /**
+     * @param array<string, array{old: mixed, new: mixed}> $changeset
+     */
     public function __construct(
         public readonly object $entity,
         public readonly string $entityClass,
         public readonly string $hookType,
+        public readonly array $changeset = [],
+        public readonly mixed $entityId = null,
+        public readonly ?string $connectionName = null,
     ) {}
 }

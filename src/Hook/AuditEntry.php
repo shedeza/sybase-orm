@@ -17,6 +17,7 @@ final class AuditEntry implements \JsonSerializable
         public readonly array $changeset,
         public readonly ?string $user,
         public readonly \DateTimeImmutable $timestamp,
+        public readonly ?string $connectionName = null,
     ) {}
 
     public function jsonSerialize(): array
@@ -28,6 +29,7 @@ final class AuditEntry implements \JsonSerializable
             'changeset' => $this->changeset,
             'user' => $this->user,
             'timestamp' => $this->timestamp->format('Y-m-d H:i:s'),
+            'connection' => $this->connectionName,
         ];
     }
 }
