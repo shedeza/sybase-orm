@@ -413,6 +413,18 @@ php bin/sybase-orm orm:db:seed --dir=database/seeds
 php bin/sybase-orm orm:db:seed --class="App\Fixture\UserFixture"
 ```
 
+## Eventos de ciclo de vida y auditoría
+
+`HookDispatcher` despacha eventos para entidades administradas por `UnitOfWork`:
+
+- **Eventos por entidad:** `PrePersist`, `PostPersist`, `PreUpdate`, `PostUpdate`, `PreRemove`, `PostRemove` y `PostRestore`.
+- **Contexto completo (`ContextAwareEventSubscriberInterface`):** los suscriptores reciben `LifecycleEventContext` con `$changeset` (preservado antes de reemplazar el snapshot en `PostUpdate`), `$entityId` y `$connectionName`.
+- **Eventos de lote (`FlushEventSubscriberInterface`):** `FlushEvent::POST_FLUSH` (tras el `COMMIT` del `UnitOfWork`, con `$ownTransaction` indicando si la transacción fue propia) y `FlushEvent::ON_ROLLBACK` (tras rollback, con `$exception`).
+- **Política de fallos:** `HookDispatcher::addSubscriber($subscriber, HookDispatcher::FAILURE_POLICY_ISOLATE)` (o `addFlushSubscriber` / `addStatementSubscriber`) captura excepciones del suscriptor, las registra en el logger PSR-3 y continúa sin abortar el `flush()`. El valor por defecto es `FAILURE_POLICY_PROPAGATE`.
+- **Escrituras SQL directas (`StatementSubscriberInterface`):** las operaciones que no pasan por `UnitOfWork` (`EntityManager::executeUpdate()`, `QueryBuilder` en modo `execute`, `NativeQuery::executeStatement()` y `ConnectionManager::executeStatement()`) **no** emiten eventos de entidad, pero emiten `StatementExecutedEvent` (`sql`, `params`, `rowCount`, `connectionName`, `timestamp`) cuando `ConnectionManager` tiene un `HookDispatcher` asociado.
+
+`SymfonyEventDispatcherSubscriber` puentea `EntityChangedEvent`, `FlushEvent` y `StatementExecutedEvent` hacia un `Psr\EventDispatcher\EventDispatcherInterface` (requiere `psr/event-dispatcher`).
+
 ## Licencia
 
 Este proyecto está licenciado bajo la [Licencia MIT](LICENSE).

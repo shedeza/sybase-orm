@@ -26,6 +26,9 @@ final class HookDispatcher
     /** @var array<int, array{subscriber: FlushEventSubscriberInterface, policy: string}> */
     private array $flushSubscribers = [];
 
+    /** @var array<int, array{subscriber: StatementSubscriberInterface, policy: string}> */
+    private array $statementSubscribers = [];
+
     public function __construct(
         private readonly MetadataReaderInterface $metadataReader,
         private ?LoggerInterface $logger = null,
@@ -70,6 +73,29 @@ final class HookDispatcher
                 'policy' => $failurePolicy,
             ];
         }
+
+        if ($subscriber instanceof StatementSubscriberInterface) {
+            $this->statementSubscribers[] = [
+                'subscriber' => $subscriber,
+                'policy' => $failurePolicy,
+            ];
+        }
+    }
+
+    /**
+     * Registers a statement-level subscriber (ConnectionManager::executeStatement).
+     *
+     * @param string $failurePolicy 'propagate' or 'isolate'.
+     */
+    public function addStatementSubscriber(
+        StatementSubscriberInterface $subscriber,
+        string $failurePolicy = self::FAILURE_POLICY_PROPAGATE,
+    ): void {
+        $this->assertValidFailurePolicy($failurePolicy);
+        $this->statementSubscribers[] = [
+            'subscriber' => $subscriber,
+            'policy' => $failurePolicy,
+        ];
     }
 
     /**
@@ -221,6 +247,38 @@ final class HookDispatcher
                     $this->logger?->error('Isolated flush subscriber failure', [
                         'subscriber' => $subscriber::class,
                         'event' => $resolvedEvent->eventType,
+                        'exception' => $e->getMessage(),
+                    ]);
+                    continue;
+                }
+
+                throw $e;
+            }
+        }
+    }
+
+    /**
+     * Dispatches a write-statement execution event to registered statement subscribers.
+     */
+    public function dispatchStatement(StatementExecutedEvent $event): void
+    {
+        $resolvedEvent = ($event->connectionName === null && $this->connectionName !== null)
+            ? new StatementExecutedEvent(
+                $event->sql,
+                $event->params,
+                $event->rowCount,
+                $this->connectionName,
+                $event->timestamp,
+            )
+            : $event;
+
+        foreach ($this->statementSubscribers as $entry) {
+            try {
+                $entry['subscriber']->onStatementExecuted($resolvedEvent);
+            } catch (\Throwable $e) {
+                if ($entry['policy'] === self::FAILURE_POLICY_ISOLATE) {
+                    $this->logger?->error('Isolated statement subscriber failure', [
+                        'subscriber' => $entry['subscriber']::class,
                         'exception' => $e->getMessage(),
                     ]);
                     continue;

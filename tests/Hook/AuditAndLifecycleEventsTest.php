@@ -21,6 +21,8 @@ use SybaseORM\Hook\EventSubscriberInterface;
 use SybaseORM\Hook\FlushEvent;
 use SybaseORM\Hook\FlushEventSubscriberInterface;
 use SybaseORM\Hook\HookDispatcher;
+use SybaseORM\Hook\StatementExecutedEvent;
+use SybaseORM\Hook\StatementSubscriberInterface;
 use SybaseORM\Hook\SymfonyEventDispatcherSubscriber;
 use SybaseORM\Metadata\MetadataReader;
 use SybaseORM\ORM\IdentityMap;
@@ -309,6 +311,64 @@ final class AuditAndLifecycleEventsTest extends TestCase
 
         $this->assertInstanceOf(FlushEvent::class, $dispatched[1]);
         $this->assertSame(FlushEvent::POST_FLUSH, $dispatched[1]->eventType);
+    }
+
+    public function testStatementExecutedEventIsDispatchedAndSupportsIsolatePolicy(): void
+    {
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->once())->method('error');
+
+        $dispatcher = new HookDispatcher(new MetadataReader(), logger: $logger, connectionName: 'nomina');
+
+        $failingStmtSub = new class implements StatementSubscriberInterface {
+            public function onStatementExecuted(StatementExecutedEvent $event): void
+            {
+                throw new \RuntimeException('Audit sink offline');
+            }
+        };
+
+        $captured = [];
+        $healthyStmtSub = new class ($captured) implements StatementSubscriberInterface {
+            /** @param array<int, StatementExecutedEvent> $captured */
+            public function __construct(private array &$captured) {}
+
+            public function onStatementExecuted(StatementExecutedEvent $event): void
+            {
+                $this->captured[] = $event;
+            }
+        };
+
+        $dispatched = [];
+        $psrDispatcher = new class ($dispatched) implements EventDispatcherInterface {
+            /** @param array<int, object> $dispatched */
+            public function __construct(private array &$dispatched) {}
+
+            public function dispatch(object $event): object
+            {
+                $this->dispatched[] = $event;
+
+                return $event;
+            }
+        };
+
+        $dispatcher->addStatementSubscriber($failingStmtSub, HookDispatcher::FAILURE_POLICY_ISOLATE);
+        $dispatcher->addStatementSubscriber($healthyStmtSub);
+        $dispatcher->addSubscriber(new SymfonyEventDispatcherSubscriber($psrDispatcher));
+
+        $dispatcher->dispatchStatement(new StatementExecutedEvent(
+            sql: 'UPDATE plaza SET activa = ? WHERE plaza_cl = ?',
+            params: [0, 'P100'],
+            rowCount: 3,
+        ));
+
+        $this->assertCount(1, $captured);
+        $this->assertSame('nomina', $captured[0]->connectionName);
+        $this->assertSame(3, $captured[0]->rowCount);
+        $this->assertSame([0, 'P100'], $captured[0]->params);
+
+        $this->assertCount(1, $dispatched);
+        $this->assertInstanceOf(StatementExecutedEvent::class, $dispatched[0]);
+        $this->assertSame('nomina', $dispatched[0]->connectionName);
     }
 }
 

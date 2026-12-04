@@ -8,6 +8,8 @@ use Psr\Log\LoggerInterface;
 use SybaseORM\Exception\ConnectionLostException;
 use SybaseORM\Exception\PersistenceException;
 use SybaseORM\Exception\TransactionException;
+use SybaseORM\Hook\HookDispatcher;
+use SybaseORM\Hook\StatementExecutedEvent;
 
 /**
  * Gestiona las conexiones PDO dblib a Sybase ASE.
@@ -34,6 +36,8 @@ class ConnectionManager implements ConnectionManagerInterface
     private bool $inTransaction = false;
     private bool $charsetConversion;
     private int $savepointCounter = 0;
+
+    private ?HookDispatcher $hookDispatcher = null;
     private bool $readOnly;
 
     /** @var string[] Stack of active savepoint names */
@@ -197,11 +201,19 @@ class ConnectionManager implements ConnectionManagerInterface
 
             $timeMs = (microtime(true) - $startTime) * 1000;
             $this->instrumentation?->onQueryEnd($sql, $params, $this->config['dbname'], $timeMs);
-
-            return $rowCount;
         } catch (\PDOException $e) {
             $this->handlePdoException($e);
         }
+
+        $this->hookDispatcher?->dispatchStatement(new StatementExecutedEvent(
+            sql: $sql,
+            params: $params,
+            rowCount: $rowCount,
+            connectionName: $this->hookDispatcher->getConnectionName() ?? $this->config['dbname'],
+            timestamp: new \DateTimeImmutable(),
+        ));
+
+        return $rowCount;
     }
 
     public function beginTransaction(): void
@@ -812,6 +824,14 @@ class ConnectionManager implements ConnectionManagerInterface
     public function isReadOnly(): bool
     {
         return $this->readOnly;
+    }
+
+    /**
+     * Attaches a HookDispatcher to emit StatementExecutedEvent on write statements.
+     */
+    public function setHookDispatcher(?HookDispatcher $hookDispatcher): void
+    {
+        $this->hookDispatcher = $hookDispatcher;
     }
 
     /**

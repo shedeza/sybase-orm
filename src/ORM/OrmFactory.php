@@ -103,6 +103,7 @@ final class OrmFactory
             logger: $logger,
             connectionName: $connectionName,
         );
+        $connectionManager->setHookDispatcher($hookDispatcher);
 
         // 4. Instantiate UnitOfWork, Hydrator, InheritanceHandler
         $entityValidator = new EntityValidator(metadataReader: $metadataReader);

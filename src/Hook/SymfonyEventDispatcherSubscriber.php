@@ -15,7 +15,7 @@ use Psr\EventDispatcher\EventDispatcherInterface;
  * Usage:
  *     $hookDispatcher->addSubscriber(new SymfonyEventDispatcherSubscriber($eventDispatcher));
  */
-final class SymfonyEventDispatcherSubscriber implements ContextAwareEventSubscriberInterface, FlushEventSubscriberInterface
+final class SymfonyEventDispatcherSubscriber implements ContextAwareEventSubscriberInterface, FlushEventSubscriberInterface, StatementSubscriberInterface
 {
     public function __construct(
         private readonly EventDispatcherInterface $eventDispatcher,
@@ -51,6 +51,11 @@ final class SymfonyEventDispatcherSubscriber implements ContextAwareEventSubscri
     }
 
     public function onRollback(FlushEvent $event): void
+    {
+        $this->eventDispatcher->dispatch($event);
+    }
+
+    public function onStatementExecuted(StatementExecutedEvent $event): void
     {
         $this->eventDispatcher->dispatch($event);
     }

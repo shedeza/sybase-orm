@@ -87,6 +87,10 @@ final class EntityManager implements EntityManagerInterface
         if ($this->connectionName !== null) {
             $this->hookDispatcher->setConnectionName($this->connectionName);
         }
+
+        if ($this->connectionManager instanceof \SybaseORM\Connection\ConnectionManager) {
+            $this->connectionManager->setHookDispatcher($this->hookDispatcher);
+        }
     }
 
     /**
