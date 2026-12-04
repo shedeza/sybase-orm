@@ -160,7 +160,7 @@ final class UnitOfWork implements UnitOfWorkInterface
             $currentValue = $this->getEntityPropertyValue($entity, $column->propertyName);
             $oldValue = $snapshot[$column->propertyName] ?? null;
 
-            if ($currentValue !== $oldValue) {
+            if ($this->hasPropertyValueChanged($oldValue, $currentValue)) {
                 $changeset[$column->propertyName] = [
                     'old' => $oldValue,
                     'new' => $currentValue,
@@ -293,6 +293,16 @@ final class UnitOfWork implements UnitOfWorkInterface
         }
     }
 
+    private function hasPropertyValueChanged(mixed $oldValue, mixed $currentValue): bool
+    {
+        if ($oldValue instanceof \DateTimeInterface && $currentValue instanceof \DateTimeInterface) {
+            return $oldValue->getTimestamp() !== $currentValue->getTimestamp()
+                || $oldValue->format('u') !== $currentValue->format('u');
+        }
+
+        return $currentValue !== $oldValue;
+    }
+
     /**
      * Takes a snapshot of all mapped property values via Reflection.
      *
@@ -303,7 +313,12 @@ final class UnitOfWork implements UnitOfWorkInterface
         $snapshot = [];
 
         foreach ($metadata->columns as $column) {
-            $snapshot[$column->propertyName] = $this->getEntityPropertyValue($entity, $column->propertyName);
+            $value = $this->getEntityPropertyValue($entity, $column->propertyName);
+            // Clone mutable DateTime instances so in-place mutations are detected on flush()
+            if ($value instanceof \DateTime) {
+                $value = clone $value;
+            }
+            $snapshot[$column->propertyName] = $value;
         }
 
         // Capture relationship values for orphan removal detection

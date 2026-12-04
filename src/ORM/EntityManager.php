@@ -831,16 +831,25 @@ final class EntityManager implements EntityManagerInterface
             $this->queryCache[$oql] = $cached;
         }
 
+        if ($cached['entity_class'] !== null && class_exists($cached['entity_class'])) {
+            $this->assertEntityConnection($cached['entity_class']);
+        }
+
         [$sql, $orderedParams] = $this->expandNamedParameters($cached['sql'], $cached['parameters'], $params);
 
         $this->logger?->debug('OQL→SQL', ['oql' => $oql, 'sql' => $sql, 'param_count' => count($orderedParams)]);
+
+        $entityClass = $cached['entity_class'] ?? null;
+        if (is_string($entityClass) && class_exists($entityClass)) {
+            $this->assertEntityConnection($entityClass);
+        }
 
         return [
             'sql' => $sql,
             'params' => $orderedParams,
             'ast' => $cached['ast'] ?? null,
             'auto_array_mode' => $cached['auto_array_mode'] ?? false,
-            'entity_class' => $cached['entity_class'] ?? null,
+            'entity_class' => $entityClass,
         ];
     }
 
@@ -908,7 +917,7 @@ final class EntityManager implements EntityManagerInterface
     public function merge(object $entity): object
     {
         $entityClass = $entity::class;
-        $metadata = $this->metadataReader->getClassMetadata($entityClass);
+        $metadata = $this->assertEntityConnection($entityClass);
         $idColumns = $metadata->getIdColumns();
 
         if (empty($idColumns)) {
@@ -1126,7 +1135,7 @@ final class EntityManager implements EntityManagerInterface
     public function refresh(object $entity): void
     {
         $entityClass = $entity::class;
-        $metadata = $this->metadataReader->getClassMetadata($entityClass);
+        $metadata = $this->assertEntityConnection($entityClass);
         $idColumns = $metadata->getIdColumns();
 
         if (empty($idColumns)) {
@@ -1178,7 +1187,13 @@ final class EntityManager implements EntityManagerInterface
 
     public function findWithLock(string $entityClass, mixed $id, int $lockMode): ?object
     {
-        $metadata = $this->metadataReader->getClassMetadata($entityClass);
+        $metadata = $this->assertEntityConnection($entityClass);
+        if ($metadata->immutable && $lockMode === LockMode::PESSIMISTIC_WRITE) {
+            throw new PersistenceException(sprintf(
+                'Cannot acquire pessimistic write lock on immutable entity "%s".',
+                $entityClass,
+            ));
+        }
         $idColumns = $metadata->getIdColumns();
 
         if (empty($idColumns)) {
@@ -1229,9 +1244,16 @@ final class EntityManager implements EntityManagerInterface
 
     public function lock(object $entity, int $lockMode, ?int $lockVersion = null): void
     {
+        $metadata = $this->assertEntityConnection($entity::class);
+        if ($metadata->immutable && $lockMode === LockMode::PESSIMISTIC_WRITE) {
+            throw new PersistenceException(sprintf(
+                'Cannot acquire pessimistic write lock on immutable entity "%s".',
+                $entity::class,
+            ));
+        }
+
         if ($lockMode === LockMode::OPTIMISTIC) {
             // Verify version matches
-            $metadata = $this->metadataReader->getClassMetadata($entity::class);
             $versionField = $this->findVersionField($metadata);
 
             if ($versionField === null) {

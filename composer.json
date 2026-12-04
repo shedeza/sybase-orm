@@ -8,6 +8,9 @@
         "psr/log": "^2.0|^3.0",
         "ext-pdo_dblib": "*"
     },
+    "suggest": {
+        "psr/event-dispatcher": "Required to bridge ORM lifecycle events with Symfony EventDispatcher via SymfonyEventDispatcherSubscriber"
+    },
     "autoload": {
         "psr-4": {
             "SybaseORM\\": "src/"

@@ -13,6 +13,7 @@ use SybaseORM\Attribute\PrePersist;
 use SybaseORM\Cache\CacheManager;
 use SybaseORM\Connection\ConnectionManager;
 use SybaseORM\Connection\ConnectionManagerInterface;
+use SybaseORM\Connection\RetryConnectionManager;
 use SybaseORM\Dialect\SybaseDialect;
 use SybaseORM\Exception\PersistenceException;
 use SybaseORM\Hook\HookDispatcher;
@@ -20,6 +21,7 @@ use SybaseORM\Hydrator\Hydrator;
 use SybaseORM\Metadata\MetadataReader;
 use SybaseORM\ORM\EntityManager;
 use SybaseORM\ORM\IdentityMap;
+use SybaseORM\ORM\LockMode;
 use SybaseORM\ORM\NativeQuery;
 use SybaseORM\ORM\UnitOfWork;
 use SybaseORM\Proxy\ProxyGenerator;
@@ -287,6 +289,79 @@ final class ReadOnlyAndImmutableTest extends TestCase
         $this->assertInstanceOf(Immutable::class, $attrs[0]->newInstance());
     }
 
+    public function testUnitOfWorkDetectsInPlaceDateTimeMutationAndIgnoresSameInstantReassignment(): void
+    {
+        $connMock = $this->createMock(ConnectionManagerInterface::class);
+        $uow = new UnitOfWork(
+            connectionManager: $connMock,
+            metadataReader: new MetadataReader(),
+            dialect: new SybaseDialect(),
+            typeCaster: new TypeCaster(),
+            identityMap: new IdentityMap(),
+        );
+
+        $entity = new DateTimeTrackedEntity();
+        $entity->id = 1;
+        $entity->mutableDate = new \DateTime('2026-12-01 10:00:00');
+        $entity->immutableDate = new \DateTimeImmutable('2026-12-01 10:00:00.123456');
+
+        $uow->registerClean($entity);
+
+        // Reassigning a new DateTimeImmutable with the exact same instant must NOT be dirty
+        $entity->immutableDate = new \DateTimeImmutable('2026-12-01 10:00:00.123456');
+        $this->assertSame([], $uow->computeChangeset($entity));
+
+        // Mutating mutable DateTime in-place MUST be detected because snapshot cloned it
+        $entity->mutableDate->modify('+1 day');
+        $changeset = $uow->computeChangeset($entity);
+        $this->assertArrayHasKey('mutableDate', $changeset);
+        $this->assertSame('2026-12-01', $changeset['mutableDate']['old']->format('Y-m-d'));
+        $this->assertSame('2026-12-02', $changeset['mutableDate']['new']->format('Y-m-d'));
+    }
+
+    public function testConnectionScopedEntityManagerRejectsMergeRefreshLockAndOqlSelect(): void
+    {
+        $emDefault = $this->createEntityManager(connectionName: 'default');
+        $emDefault->setEntityClasses([Rhbdd01EmpleadoEntity::class]);
+        $emp = new Rhbdd01EmpleadoEntity();
+        $emp->id = 1;
+
+        foreach ([
+            fn() => $emDefault->merge($emp),
+            fn() => $emDefault->refresh($emp),
+            fn() => $emDefault->findWithLock(Rhbdd01EmpleadoEntity::class, 1, LockMode::NONE),
+            fn() => $emDefault->lock($emp, LockMode::PESSIMISTIC_WRITE),
+            fn() => $emDefault->query('SELECT e FROM Rhbdd01EmpleadoEntity e'),
+        ] as $call) {
+            try {
+                $call();
+                $this->fail('Expected PersistenceException for mismatched connection');
+            } catch (PersistenceException $e) {
+                $this->assertStringContainsString('bound to connection "rhbdd01"', $e->getMessage());
+            }
+        }
+    }
+
+    public function testPessimisticWriteLockRejectsImmutableEntity(): void
+    {
+        $em = $this->createEntityManager();
+        $entity = new ImmutableReportEntity();
+        $entity->id = 1;
+
+        $this->expectException(PersistenceException::class);
+        $this->expectExceptionMessage('Cannot acquire pessimistic write lock on immutable entity');
+
+        $em->lock($entity, LockMode::PESSIMISTIC_WRITE);
+    }
+
+    public function testRetryConnectionManagerExposesIsReadOnly(): void
+    {
+        $inner = new ConnectionManager(['dbname' => 'rhbdd01', 'read_only' => true]);
+        $retry = new RetryConnectionManager($inner);
+
+        $this->assertTrue($retry->isReadOnly());
+    }
+
     private function createEntityManager(?string $connectionName = null): EntityManager
     {
         $connMock = $this->createMock(ConnectionManagerInterface::class);
@@ -363,4 +438,18 @@ class Rhbdd01EmpleadoEntity
     #[Id]
     #[Column]
     public int $id = 0;
+}
+
+#[Entity(table: 'date_tracked')]
+class DateTimeTrackedEntity
+{
+    #[Id]
+    #[Column]
+    public int $id = 0;
+
+    #[Column(type: 'datetime')]
+    public \DateTime $mutableDate;
+
+    #[Column(type: 'datetime')]
+    public \DateTimeImmutable $immutableDate;
 }
