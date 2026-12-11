@@ -7,7 +7,9 @@ namespace SybaseORM\Tests\Connection;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use SybaseORM\Connection\ConnectionManager;
+use SybaseORM\Connection\CursorTrackingStatement;
 use SybaseORM\Connection\RetryConnectionManager;
+use SybaseORM\Exception\NestedQueryException;
 use SybaseORM\Exception\ResultsPendingException;
 use SybaseORM\Instrumentation\InstrumentationCollector;
 
@@ -156,13 +158,107 @@ final class CursorAndInstrumentationTest extends TestCase
         $this->assertSame(['id' => 9], $retry->fetchAssociative('SELECT id FROM users'));
     }
 
+    public function testClosedCursorDoesNotEmitFalsePositiveWarning(): void
+    {
+        $pdo = new \PDO('sqlite::memory:', null, null, [
+            \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
+            \PDO::ATTR_STATEMENT_CLASS => [CursorTrackingStatement::class],
+        ]);
+        $pdo->exec('CREATE TABLE items (id INTEGER PRIMARY KEY)');
+        $pdo->exec('INSERT INTO items VALUES (1), (2)');
+
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->never())->method('warning');
+        $logger->expects($this->never())->method('error');
+
+        $collector = new InstrumentationCollector();
+        $cm = $this->createConnectionManagerWithPdo($pdo, $collector, $logger);
+
+        // 1. Partial read + explicit closeCursor() while variable stays in scope
+        $stmt = $cm->executeQuery('SELECT id FROM items ORDER BY id');
+        $this->assertInstanceOf(CursorTrackingStatement::class, $stmt);
+        $this->assertSame(['id' => 1], $stmt->fetch(\PDO::FETCH_ASSOC));
+        $stmt->closeCursor();
+
+        $this->assertNull($cm->getLastOpenStatementSql());
+        $cm->beginTransaction();
+        $cm->rollback();
+
+        // 2. Full read to EOF (fetch returns false)
+        $stmt2 = $cm->executeQuery('SELECT id FROM items ORDER BY id');
+        while ($stmt2->fetch(\PDO::FETCH_ASSOC)) {
+        }
+        $this->assertNull($cm->getLastOpenStatementSql());
+        $cm->beginTransaction();
+        $cm->rollback();
+
+        $this->assertSame([], $collector->getPendingCursorsClosed());
+        unset($stmt, $stmt2);
+    }
+
+    public function testNestedExecuteQueryLogsErrorAndThrowsInStrictMode(): void
+    {
+        $pdo = new \PDO('sqlite::memory:', null, null, [
+            \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
+            \PDO::ATTR_STATEMENT_CLASS => [CursorTrackingStatement::class],
+        ]);
+        $pdo->exec('CREATE TABLE items (id INTEGER PRIMARY KEY)');
+        $pdo->exec('INSERT INTO items VALUES (1), (2), (3)');
+
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->once())->method('error');
+        $logger->expects($this->never())->method('warning');
+
+        $collector = new InstrumentationCollector();
+        $cm = $this->createConnectionManagerWithPdo($pdo, $collector, $logger, strictCursors: false);
+
+        $outer = $cm->executeQuery('SELECT id FROM items ORDER BY id');
+        $this->assertSame(['id' => 1], $outer->fetch(\PDO::FETCH_ASSOC));
+
+        $inner = $cm->executeQuery('SELECT 1 AS uno');
+        $inner->closeCursor();
+
+        $closed = $collector->getPendingCursorsClosed();
+        $this->assertCount(1, $closed);
+        $this->assertTrue($closed[0]['was_reading']);
+        $this->assertSame('executeQuery', $closed[0]['next_operation']);
+
+        // Strict mode throws NestedQueryException
+        $cmStrict = $this->createConnectionManagerWithPdo($pdo, strictCursors: true);
+        $outer2 = $cmStrict->executeQuery('SELECT id FROM items ORDER BY id');
+        $this->assertSame(['id' => 1], $outer2->fetch(\PDO::FETCH_ASSOC));
+
+        $this->expectException(NestedQueryException::class);
+        $this->expectExceptionMessage('truncated an active cursor');
+
+        $cmStrict->executeQuery('SELECT 1 AS uno');
+    }
+
+    public function testFetchAllAssociativeRecordsRowCountInCollector(): void
+    {
+        $pdo = new \PDO('sqlite::memory:', null, null, [
+            \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
+            \PDO::ATTR_STATEMENT_CLASS => [CursorTrackingStatement::class],
+        ]);
+        $pdo->exec('CREATE TABLE items (id INTEGER PRIMARY KEY)');
+        $pdo->exec('INSERT INTO items VALUES (1), (2), (3)');
+
+        $collector = new InstrumentationCollector();
+        $cm = $this->createConnectionManagerWithPdo($pdo, $collector);
+
+        $rows = $cm->fetchAllAssociative('SELECT id FROM items');
+        $this->assertCount(3, $rows);
+        $this->assertSame(3, $collector->getQueries()[0]['row_count'] ?? null);
+    }
+
     private function createConnectionManagerWithPdo(
         \PDO $pdo,
         ?InstrumentationCollector $collector = null,
         ?LoggerInterface $logger = null,
+        bool $strictCursors = false,
     ): ConnectionManager {
         $cm = new ConnectionManager(
-            ['dbname' => 'test_db', 'charset_conversion' => false],
+            ['dbname' => 'test_db', 'charset_conversion' => false, 'strict_cursors' => $strictCursors],
             $logger,
             $collector,
         );

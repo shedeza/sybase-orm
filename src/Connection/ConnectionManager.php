@@ -6,11 +6,13 @@ namespace SybaseORM\Connection;
 
 use Psr\Log\LoggerInterface;
 use SybaseORM\Exception\ConnectionLostException;
+use SybaseORM\Exception\NestedQueryException;
 use SybaseORM\Exception\PersistenceException;
 use SybaseORM\Exception\ResultsPendingException;
 use SybaseORM\Exception\TransactionException;
 use SybaseORM\Hook\HookDispatcher;
 use SybaseORM\Hook\StatementExecutedEvent;
+use SybaseORM\Instrumentation\OrmCursorInstrumentationInterface;
 use SybaseORM\Instrumentation\OrmQueryErrorInstrumentationInterface;
 
 /**
@@ -46,6 +48,7 @@ class ConnectionManager implements FetchableConnectionInterface
 
     private ?string $lastOpenStatementSql = null;
     private bool $readOnly;
+    private bool $strictCursors;
 
     /** @var string[] Stack of active savepoint names */
     private array $savepointStack = [];
@@ -66,6 +69,7 @@ class ConnectionManager implements FetchableConnectionInterface
     ) {
         $this->charsetConversion = (bool) ($config['charset_conversion'] ?? false);
         $this->readOnly = (bool) ($config['read_only'] ?? false);
+        $this->strictCursors = (bool) ($config['strict_cursors'] ?? false);
 
         $this->config = array_merge([
             'host' => 'localhost',
@@ -126,6 +130,7 @@ class ConnectionManager implements FetchableConnectionInterface
 
         $options = [
             \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
+            \PDO::ATTR_STATEMENT_CLASS => [CursorTrackingStatement::class],
         ];
 
         if ($this->config['persistent']) {
@@ -154,10 +159,12 @@ class ConnectionManager implements FetchableConnectionInterface
      * Executes a SQL query and returns the open PDOStatement.
      *
      * IMPORTANT (pdo_dblib / Sybase ASE): Only one active result set is allowed per connection.
-     * Leaving unread rows or forgetting closeCursor() causes subsequent beginTransaction() or
-     * exec() calls to fail with DB-Library error 20019 (whereas prepare()/query() may appear
-     * to work). Prefer fetchAssociative(), fetchAllAssociative(), fetchOne(), or
-     * iterateAssociative() which always close the cursor in a finally block.
+     * - Leaving unread rows or forgetting closeCursor() causes subsequent beginTransaction() or
+     *   exec() calls to fail with DB-Library error 20019.
+     * - Calling executeQuery() again inside an active fetch() loop silently truncates the first
+     *   result set under pdo_dblib (enable strict_cursors: true to throw NestedQueryException).
+     * Prefer fetchAssociative(), fetchAllAssociative(), fetchOne(), or iterateAssociative()
+     * which always close the cursor in a finally block.
      */
     public function executeQuery(string $sql, array $params = []): \PDOStatement
     {
@@ -177,6 +184,7 @@ class ConnectionManager implements FetchableConnectionInterface
             $row = $stmt->fetch(\PDO::FETCH_ASSOC);
             $timeMs = (microtime(true) - $startTime) * 1000;
             $this->instrumentation?->onQueryEnd($sql, $params, $this->config['dbname'], $timeMs);
+            $this->notifyRowsFetched($sql, $row === false ? 0 : 1, $timeMs);
 
             return $row === false ? null : $this->convertResultRow($row);
         } catch (\PDOException $e) {
@@ -200,6 +208,7 @@ class ConnectionManager implements FetchableConnectionInterface
             $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
             $timeMs = (microtime(true) - $startTime) * 1000;
             $this->instrumentation?->onQueryEnd($sql, $params, $this->config['dbname'], $timeMs);
+            $this->notifyRowsFetched($sql, count($rows), $timeMs);
 
             return array_map(fn(array $row) => $this->convertResultRow($row), $rows);
         } catch (\PDOException $e) {
@@ -223,6 +232,7 @@ class ConnectionManager implements FetchableConnectionInterface
             $value = $stmt->fetchColumn();
             $timeMs = (microtime(true) - $startTime) * 1000;
             $this->instrumentation?->onQueryEnd($sql, $params, $this->config['dbname'], $timeMs);
+            $this->notifyRowsFetched($sql, $value === false ? 0 : 1, $timeMs);
 
             if (is_string($value)) {
                 return $this->convertResultRow(['v' => $value])['v'];
@@ -247,12 +257,15 @@ class ConnectionManager implements FetchableConnectionInterface
         $stmt = $this->executeQueryInternal($sql, $params, recordEndTiming: false);
 
         try {
+            $rowCount = 0;
             while (($row = $stmt->fetch(\PDO::FETCH_ASSOC)) !== false) {
+                $rowCount++;
                 yield $this->convertResultRow($row);
             }
 
             $timeMs = (microtime(true) - $startTime) * 1000;
             $this->instrumentation?->onQueryEnd($sql, $params, $this->config['dbname'], $timeMs);
+            $this->notifyRowsFetched($sql, $rowCount, $timeMs);
         } catch (\PDOException $e) {
             $this->notifyQueryError($sql, $params, (microtime(true) - $startTime) * 1000, $e);
             $this->handlePdoException($e, $sql);
@@ -271,7 +284,7 @@ class ConnectionManager implements FetchableConnectionInterface
             $this->assertReadOnlySql($sql);
         }
 
-        $this->closePendingCursorIfAny('executeQuery');
+        $this->closePendingCursorIfAny('executeQuery', $sql);
         $startTime = microtime(true);
 
         try {
@@ -760,7 +773,12 @@ class ConnectionManager implements FetchableConnectionInterface
      */
     public function getLastOpenStatementSql(): ?string
     {
-        if ($this->lastOpenStatement?->get() === null) {
+        $stmt = $this->lastOpenStatement?->get();
+        if ($stmt === null) {
+            return null;
+        }
+
+        if ($stmt instanceof CursorTrackingStatement && !$stmt->isCursorOpen()) {
             return null;
         }
 
@@ -768,10 +786,11 @@ class ConnectionManager implements FetchableConnectionInterface
     }
 
     /**
-     * Closes a still-referenced PDOStatement from a prior executeQuery() before starting
-     * a new operation, preventing DB-Library error 20019 (results pending).
+     * Closes a still-open PDOStatement from a prior executeQuery() before starting
+     * a new operation, preventing DB-Library error 20019 (results pending) and
+     * detecting nested queries that truncate an active fetch loop.
      */
-    private function closePendingCursorIfAny(string $nextOperation): void
+    private function closePendingCursorIfAny(string $nextOperation, ?string $nextSql = null): void
     {
         if ($this->lastOpenStatement === null) {
             return;
@@ -782,17 +801,59 @@ class ConnectionManager implements FetchableConnectionInterface
         $this->lastOpenStatement = null;
         $this->lastOpenStatementSql = null;
 
-        if ($stmt instanceof \PDOStatement) {
-            $this->logger?->warning('Closing pending cursor before {operation}: {sql}', [
-                'operation' => $nextOperation,
-                'sql' => $openSql,
+        if (!$stmt instanceof \PDOStatement) {
+            return;
+        }
+
+        if ($stmt instanceof CursorTrackingStatement && !$stmt->isCursorOpen()) {
+            return;
+        }
+
+        $wasReading = $stmt instanceof CursorTrackingStatement && $stmt->isReading();
+
+        try {
+            $stmt->closeCursor();
+        } catch (\Throwable) {
+            // Best-effort cursor release
+        }
+
+        if ($this->instrumentation instanceof OrmCursorInstrumentationInterface) {
+            $this->instrumentation->onPendingCursorClosed($openSql ?? '', $nextOperation, $wasReading);
+        }
+
+        if ($nextOperation === 'executeQuery' && $wasReading) {
+            $this->logger?->error('Nested executeQuery() truncated an active cursor on connection "{dbname}": {open_sql} -> {new_sql}', [
+                'dbname' => $this->config['dbname'],
+                'open_sql' => $openSql,
+                'new_sql' => $nextSql,
             ]);
 
-            try {
-                $stmt->closeCursor();
-            } catch (\Throwable) {
-                // Best-effort cursor release
+            if ($this->strictCursors) {
+                throw new NestedQueryException(
+                    sprintf(
+                        'Nested executeQuery() on connection "%s" truncated an active cursor ("%s") before executing "%s". Read all rows with fetchAllAssociative() before starting a nested query.',
+                        $this->config['dbname'],
+                        mb_substr((string) $openSql, 0, 120),
+                        mb_substr((string) $nextSql, 0, 120),
+                    ),
+                    $nextSql,
+                    $openSql,
+                );
             }
+
+            return;
+        }
+
+        $this->logger?->warning('Closing pending cursor before {operation}: {sql}', [
+            'operation' => $nextOperation,
+            'sql' => $openSql,
+        ]);
+    }
+
+    private function notifyRowsFetched(string $sql, int $rowCount, float $totalTimeMs): void
+    {
+        if ($this->instrumentation instanceof OrmCursorInstrumentationInterface) {
+            $this->instrumentation->onQueryRowsFetched($sql, $this->config['dbname'], $rowCount, $totalTimeMs);
         }
     }
 

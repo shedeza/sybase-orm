@@ -20,7 +20,7 @@ namespace SybaseORM\Instrumentation;
  *     $collector->getTotalQueryTime(); // Total DB time in ms
  *     $collector->getStats();         // Summary stats
  */
-final class InstrumentationCollector implements OrmQueryErrorInstrumentationInterface
+final class InstrumentationCollector implements OrmQueryErrorInstrumentationInterface, OrmCursorInstrumentationInterface
 {
     /** @var array<int, array{sql: string, params: array, connection: string, time_ms: float|null}> */
     private array $queries = [];
@@ -37,6 +37,9 @@ final class InstrumentationCollector implements OrmQueryErrorInstrumentationInte
      * }>
      */
     private array $errors = [];
+
+    /** @var array<int, array{open_sql: string, next_operation: string, was_reading: bool}> */
+    private array $pendingCursorsClosed = [];
 
     /** @var array{hydrations: int, collections: int, identity_hits: int, identity_misses: int, cache_hits: int, cache_misses: int, cache_writes: int, lazy_loads: int, flushes: int, transactions: int, rollbacks: int} */
     private array $counters = [
@@ -94,6 +97,23 @@ final class InstrumentationCollector implements OrmQueryErrorInstrumentationInte
             'code' => $error->getCode(),
             'message' => $error->getMessage(),
         ];
+    }
+
+    public function onPendingCursorClosed(string $openSql, string $nextOperation, bool $wasReading): void
+    {
+        $this->pendingCursorsClosed[] = [
+            'open_sql' => $openSql,
+            'next_operation' => $nextOperation,
+            'was_reading' => $wasReading,
+        ];
+    }
+
+    public function onQueryRowsFetched(string $sql, string $connection, int $rowCount, float $totalTimeMs): void
+    {
+        if ($this->currentQueryIndex >= 0 && isset($this->queries[$this->currentQueryIndex])) {
+            $this->queries[$this->currentQueryIndex]['row_count'] = $rowCount;
+            $this->queries[$this->currentQueryIndex]['time_ms'] = $totalTimeMs;
+        }
     }
 
     // ── Hydration ───────────────────────────────────────────────────
@@ -237,6 +257,16 @@ final class InstrumentationCollector implements OrmQueryErrorInstrumentationInte
     }
 
     /**
+     * Returns all pending cursors that were automatically closed before a subsequent operation.
+     *
+     * @return array<int, array{open_sql: string, next_operation: string, was_reading: bool}>
+     */
+    public function getPendingCursorsClosed(): array
+    {
+        return $this->pendingCursorsClosed;
+    }
+
+    /**
      * Returns all counter statistics.
      *
      * @return array<string, int|float>
@@ -272,6 +302,7 @@ final class InstrumentationCollector implements OrmQueryErrorInstrumentationInte
     {
         $this->queries = [];
         $this->errors = [];
+        $this->pendingCursorsClosed = [];
         $this->counters = array_map(fn() => 0, $this->counters);
         $this->totalQueryTime = 0.0;
         $this->totalFlushTime = 0.0;
