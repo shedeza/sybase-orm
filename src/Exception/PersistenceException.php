@@ -7,7 +7,7 @@ namespace SybaseORM\Exception;
 /**
  * Lanzada cuando ocurre un error durante la persistencia (flush) de entidades.
  */
-final class PersistenceException extends SybaseORMException
+class PersistenceException extends SybaseORMException
 {
     public function __construct(
         string $message = 'An error occurred during persistence.',

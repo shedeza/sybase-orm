@@ -20,10 +20,23 @@ namespace SybaseORM\Instrumentation;
  *     $collector->getTotalQueryTime(); // Total DB time in ms
  *     $collector->getStats();         // Summary stats
  */
-final class InstrumentationCollector implements OrmInstrumentationInterface
+final class InstrumentationCollector implements OrmQueryErrorInstrumentationInterface
 {
     /** @var array<int, array{sql: string, params: array, connection: string, time_ms: float|null}> */
     private array $queries = [];
+
+    /**
+     * @var array<int, array{
+     *     sql: string,
+     *     params: array,
+     *     connection: string,
+     *     time_ms: float,
+     *     exception_class: string,
+     *     code: int|string,
+     *     message: string
+     * }>
+     */
+    private array $errors = [];
 
     /** @var array{hydrations: int, collections: int, identity_hits: int, identity_misses: int, cache_hits: int, cache_misses: int, cache_writes: int, lazy_loads: int, flushes: int, transactions: int, rollbacks: int} */
     private array $counters = [
@@ -63,6 +76,24 @@ final class InstrumentationCollector implements OrmInstrumentationInterface
             $this->queries[$this->currentQueryIndex]['time_ms'] = $timeMs;
         }
         $this->totalQueryTime += $timeMs;
+    }
+
+    public function onQueryError(string $sql, array $params, string $connection, float $timeMs, \Throwable $error): void
+    {
+        if ($this->currentQueryIndex >= 0 && isset($this->queries[$this->currentQueryIndex]) && $this->queries[$this->currentQueryIndex]['time_ms'] === null) {
+            $this->queries[$this->currentQueryIndex]['time_ms'] = $timeMs;
+        }
+        $this->totalQueryTime += $timeMs;
+
+        $this->errors[] = [
+            'sql' => $sql,
+            'params' => $params,
+            'connection' => $connection,
+            'time_ms' => $timeMs,
+            'exception_class' => $error::class,
+            'code' => $error->getCode(),
+            'message' => $error->getMessage(),
+        ];
     }
 
     // ── Hydration ───────────────────────────────────────────────────
@@ -180,6 +211,32 @@ final class InstrumentationCollector implements OrmInstrumentationInterface
     }
 
     /**
+     * Returns all recorded query/transaction errors.
+     *
+     * @return array<int, array{
+     *     sql: string,
+     *     params: array,
+     *     connection: string,
+     *     time_ms: float,
+     *     exception_class: string,
+     *     code: int|string,
+     *     message: string
+     * }>
+     */
+    public function getErrors(): array
+    {
+        return $this->errors;
+    }
+
+    /**
+     * Returns the number of recorded errors.
+     */
+    public function getErrorCount(): int
+    {
+        return count($this->errors);
+    }
+
+    /**
      * Returns all counter statistics.
      *
      * @return array<string, int|float>
@@ -188,6 +245,7 @@ final class InstrumentationCollector implements OrmInstrumentationInterface
     {
         return array_merge($this->counters, [
             'query_count' => $this->getQueryCount(),
+            'error_count' => $this->getErrorCount(),
             'total_query_time_ms' => $this->totalQueryTime,
             'total_flush_time_ms' => $this->totalFlushTime,
         ]);
@@ -213,6 +271,7 @@ final class InstrumentationCollector implements OrmInstrumentationInterface
     public function reset(): void
     {
         $this->queries = [];
+        $this->errors = [];
         $this->counters = array_map(fn() => 0, $this->counters);
         $this->totalQueryTime = 0.0;
         $this->totalFlushTime = 0.0;

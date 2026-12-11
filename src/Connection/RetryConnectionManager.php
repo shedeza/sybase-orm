@@ -18,7 +18,7 @@ use SybaseORM\Exception\ConnectionLostException;
  *     $inner = new ConnectionManager($config, $logger);
  *     $connection = new RetryConnectionManager($inner, maxRetries: 3, delayMs: 200);
  */
-final class RetryConnectionManager implements ConnectionManagerInterface
+final class RetryConnectionManager implements FetchableConnectionInterface
 {
     public function __construct(
         private readonly ConnectionManager $inner,
@@ -38,6 +38,35 @@ final class RetryConnectionManager implements ConnectionManagerInterface
             fn() => $this->inner->executeQuery($sql, $params),
             'executeQuery',
         );
+    }
+
+    public function fetchAssociative(string $sql, array $params = []): ?array
+    {
+        return $this->retryOnConnectionLost(
+            fn() => $this->inner->fetchAssociative($sql, $params),
+            'fetchAssociative',
+        );
+    }
+
+    public function fetchAllAssociative(string $sql, array $params = []): array
+    {
+        return $this->retryOnConnectionLost(
+            fn() => $this->inner->fetchAllAssociative($sql, $params),
+            'fetchAllAssociative',
+        );
+    }
+
+    public function fetchOne(string $sql, array $params = []): mixed
+    {
+        return $this->retryOnConnectionLost(
+            fn() => $this->inner->fetchOne($sql, $params),
+            'fetchOne',
+        );
+    }
+
+    public function iterateAssociative(string $sql, array $params = []): \Generator
+    {
+        return $this->inner->iterateAssociative($sql, $params);
     }
 
     public function executeStatement(string $sql, array $params = []): int

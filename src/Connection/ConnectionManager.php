@@ -7,9 +7,11 @@ namespace SybaseORM\Connection;
 use Psr\Log\LoggerInterface;
 use SybaseORM\Exception\ConnectionLostException;
 use SybaseORM\Exception\PersistenceException;
+use SybaseORM\Exception\ResultsPendingException;
 use SybaseORM\Exception\TransactionException;
 use SybaseORM\Hook\HookDispatcher;
 use SybaseORM\Hook\StatementExecutedEvent;
+use SybaseORM\Instrumentation\OrmQueryErrorInstrumentationInterface;
 
 /**
  * Gestiona las conexiones PDO dblib a Sybase ASE.
@@ -18,7 +20,7 @@ use SybaseORM\Hook\StatementExecutedEvent;
  * ejecuta SET ANSINULL ON y SET QUOTED_IDENTIFIER ON al establecer conexión,
  * soporta conexiones persistentes, y gestiona transacciones con niveles de aislamiento.
  */
-class ConnectionManager implements ConnectionManagerInterface
+class ConnectionManager implements FetchableConnectionInterface
 {
     private const VALID_ISOLATION_LEVELS = [
         'READ UNCOMMITTED',
@@ -38,6 +40,11 @@ class ConnectionManager implements ConnectionManagerInterface
     private int $savepointCounter = 0;
 
     private ?HookDispatcher $hookDispatcher = null;
+
+    /** @var \WeakReference<\PDOStatement>|null */
+    private ?\WeakReference $lastOpenStatement = null;
+
+    private ?string $lastOpenStatementSql = null;
     private bool $readOnly;
 
     /** @var string[] Stack of active savepoint names */
@@ -143,11 +150,129 @@ class ConnectionManager implements ConnectionManagerInterface
         return $this->connection;
     }
 
+    /**
+     * Executes a SQL query and returns the open PDOStatement.
+     *
+     * IMPORTANT (pdo_dblib / Sybase ASE): Only one active result set is allowed per connection.
+     * Leaving unread rows or forgetting closeCursor() causes subsequent beginTransaction() or
+     * exec() calls to fail with DB-Library error 20019 (whereas prepare()/query() may appear
+     * to work). Prefer fetchAssociative(), fetchAllAssociative(), fetchOne(), or
+     * iterateAssociative() which always close the cursor in a finally block.
+     */
     public function executeQuery(string $sql, array $params = []): \PDOStatement
+    {
+        $stmt = $this->executeQueryInternal($sql, $params, recordEndTiming: true);
+        $this->lastOpenStatement = \WeakReference::create($stmt);
+        $this->lastOpenStatementSql = $sql;
+
+        return $stmt;
+    }
+
+    public function fetchAssociative(string $sql, array $params = []): ?array
+    {
+        $startTime = microtime(true);
+        $stmt = $this->executeQueryInternal($sql, $params, recordEndTiming: false);
+
+        try {
+            $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+            $timeMs = (microtime(true) - $startTime) * 1000;
+            $this->instrumentation?->onQueryEnd($sql, $params, $this->config['dbname'], $timeMs);
+
+            return $row === false ? null : $this->convertResultRow($row);
+        } catch (\PDOException $e) {
+            $this->notifyQueryError($sql, $params, (microtime(true) - $startTime) * 1000, $e);
+            $this->handlePdoException($e, $sql);
+        } catch (\Throwable $e) {
+            $this->notifyQueryError($sql, $params, (microtime(true) - $startTime) * 1000, $e);
+
+            throw new PersistenceException('Query failed: ' . $e->getMessage(), (int) $e->getCode(), $e);
+        } finally {
+            $stmt->closeCursor();
+        }
+    }
+
+    public function fetchAllAssociative(string $sql, array $params = []): array
+    {
+        $startTime = microtime(true);
+        $stmt = $this->executeQueryInternal($sql, $params, recordEndTiming: false);
+
+        try {
+            $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+            $timeMs = (microtime(true) - $startTime) * 1000;
+            $this->instrumentation?->onQueryEnd($sql, $params, $this->config['dbname'], $timeMs);
+
+            return array_map(fn(array $row) => $this->convertResultRow($row), $rows);
+        } catch (\PDOException $e) {
+            $this->notifyQueryError($sql, $params, (microtime(true) - $startTime) * 1000, $e);
+            $this->handlePdoException($e, $sql);
+        } catch (\Throwable $e) {
+            $this->notifyQueryError($sql, $params, (microtime(true) - $startTime) * 1000, $e);
+
+            throw new PersistenceException('Query failed: ' . $e->getMessage(), (int) $e->getCode(), $e);
+        } finally {
+            $stmt->closeCursor();
+        }
+    }
+
+    public function fetchOne(string $sql, array $params = []): mixed
+    {
+        $startTime = microtime(true);
+        $stmt = $this->executeQueryInternal($sql, $params, recordEndTiming: false);
+
+        try {
+            $value = $stmt->fetchColumn();
+            $timeMs = (microtime(true) - $startTime) * 1000;
+            $this->instrumentation?->onQueryEnd($sql, $params, $this->config['dbname'], $timeMs);
+
+            if (is_string($value)) {
+                return $this->convertResultRow(['v' => $value])['v'];
+            }
+
+            return $value;
+        } catch (\PDOException $e) {
+            $this->notifyQueryError($sql, $params, (microtime(true) - $startTime) * 1000, $e);
+            $this->handlePdoException($e, $sql);
+        } catch (\Throwable $e) {
+            $this->notifyQueryError($sql, $params, (microtime(true) - $startTime) * 1000, $e);
+
+            throw new PersistenceException('Query failed: ' . $e->getMessage(), (int) $e->getCode(), $e);
+        } finally {
+            $stmt->closeCursor();
+        }
+    }
+
+    public function iterateAssociative(string $sql, array $params = []): \Generator
+    {
+        $startTime = microtime(true);
+        $stmt = $this->executeQueryInternal($sql, $params, recordEndTiming: false);
+
+        try {
+            while (($row = $stmt->fetch(\PDO::FETCH_ASSOC)) !== false) {
+                yield $this->convertResultRow($row);
+            }
+
+            $timeMs = (microtime(true) - $startTime) * 1000;
+            $this->instrumentation?->onQueryEnd($sql, $params, $this->config['dbname'], $timeMs);
+        } catch (\PDOException $e) {
+            $this->notifyQueryError($sql, $params, (microtime(true) - $startTime) * 1000, $e);
+            $this->handlePdoException($e, $sql);
+        } catch (\Throwable $e) {
+            $this->notifyQueryError($sql, $params, (microtime(true) - $startTime) * 1000, $e);
+
+            throw new PersistenceException('Query failed: ' . $e->getMessage(), (int) $e->getCode(), $e);
+        } finally {
+            $stmt->closeCursor();
+        }
+    }
+
+    private function executeQueryInternal(string $sql, array $params, bool $recordEndTiming): \PDOStatement
     {
         if ($this->readOnly) {
             $this->assertReadOnlySql($sql);
         }
+
+        $this->closePendingCursorIfAny('executeQuery');
+        $startTime = microtime(true);
 
         try {
             $pdo = $this->getRawConnection();
@@ -160,13 +285,17 @@ class ConnectionManager implements ConnectionManagerInterface
             $this->bindParams($stmt, $this->convertParams($params));
             $stmt->execute();
 
-            $timeMs = (microtime(true) - $startTime) * 1000;
-            $this->instrumentation?->onQueryEnd($sql, $params, $this->config['dbname'], $timeMs);
+            if ($recordEndTiming) {
+                $timeMs = (microtime(true) - $startTime) * 1000;
+                $this->instrumentation?->onQueryEnd($sql, $params, $this->config['dbname'], $timeMs);
+            }
 
             return $stmt;
         } catch (\PDOException $e) {
-            $this->handlePdoException($e);
+            $this->notifyQueryError($sql, $params, (microtime(true) - $startTime) * 1000, $e);
+            $this->handlePdoException($e, $sql);
         } catch (\Throwable $e) {
+            $this->notifyQueryError($sql, $params, (microtime(true) - $startTime) * 1000, $e);
             // BUG-03 fix: catch all Throwable (e.g. InvalidArgumentException from bindParams)
             // so the method always either returns or throws, satisfying static analysis
             // and preventing PHP fatal "function did not return a value" errors.
@@ -186,6 +315,9 @@ class ConnectionManager implements ConnectionManagerInterface
             );
         }
 
+        $this->closePendingCursorIfAny('executeStatement');
+        $startTime = microtime(true);
+
         try {
             $pdo = $this->getRawConnection();
             [$sql, $params] = $this->expandArrayParams($sql, $params);
@@ -202,7 +334,8 @@ class ConnectionManager implements ConnectionManagerInterface
             $timeMs = (microtime(true) - $startTime) * 1000;
             $this->instrumentation?->onQueryEnd($sql, $params, $this->config['dbname'], $timeMs);
         } catch (\PDOException $e) {
-            $this->handlePdoException($e);
+            $this->notifyQueryError($sql, $params, (microtime(true) - $startTime) * 1000, $e);
+            $this->handlePdoException($e, $sql);
         }
 
         $this->hookDispatcher?->dispatchStatement(new StatementExecutedEvent(
@@ -224,14 +357,17 @@ class ConnectionManager implements ConnectionManagerInterface
             );
         }
 
+        $this->closePendingCursorIfAny('beginTransaction');
         $pdo = $this->getRawConnection();
+        $startTime = microtime(true);
 
         try {
             $pdo->beginTransaction();
             $this->inTransaction = true;
             $this->instrumentation?->onTransactionBegin();
         } catch (\PDOException $e) {
-            $this->handlePdoException($e);
+            $this->notifyQueryError('BEGIN TRANSACTION', [], (microtime(true) - $startTime) * 1000, $e);
+            $this->handlePdoException($e, 'BEGIN TRANSACTION');
         }
     }
 
@@ -241,13 +377,16 @@ class ConnectionManager implements ConnectionManagerInterface
             throw new TransactionException('Cannot commit: no active transaction.');
         }
 
+        $startTime = microtime(true);
+
         try {
             $this->getRawConnection()->commit();
             $this->inTransaction = false;
             $this->savepointStack = [];
             $this->instrumentation?->onTransactionCommit(0.0);
         } catch (\PDOException $e) {
-            $this->handlePdoException($e);
+            $this->notifyQueryError('COMMIT TRANSACTION', [], (microtime(true) - $startTime) * 1000, $e);
+            $this->handlePdoException($e, 'COMMIT TRANSACTION');
         }
     }
 
@@ -257,13 +396,16 @@ class ConnectionManager implements ConnectionManagerInterface
             throw new TransactionException('Cannot rollback: no active transaction.');
         }
 
+        $startTime = microtime(true);
+
         try {
             $this->getRawConnection()->rollBack();
             $this->inTransaction = false;
             $this->savepointStack = [];
             $this->instrumentation?->onTransactionRollback('explicit');
         } catch (\PDOException $e) {
-            $this->handlePdoException($e);
+            $this->notifyQueryError('ROLLBACK TRANSACTION', [], (microtime(true) - $startTime) * 1000, $e);
+            $this->handlePdoException($e, 'ROLLBACK TRANSACTION');
         }
     }
 
@@ -613,7 +755,55 @@ class ConnectionManager implements ConnectionManagerInterface
      * @throws \SybaseORM\Exception\PersistenceException For other database errors.
      * @return never
      */
-    private function handlePdoException(\PDOException $e): never
+    /**
+     * Returns the SQL of the last executeQuery() statement if it is still referenced/open, or null.
+     */
+    public function getLastOpenStatementSql(): ?string
+    {
+        if ($this->lastOpenStatement?->get() === null) {
+            return null;
+        }
+
+        return $this->lastOpenStatementSql;
+    }
+
+    /**
+     * Closes a still-referenced PDOStatement from a prior executeQuery() before starting
+     * a new operation, preventing DB-Library error 20019 (results pending).
+     */
+    private function closePendingCursorIfAny(string $nextOperation): void
+    {
+        if ($this->lastOpenStatement === null) {
+            return;
+        }
+
+        $stmt = $this->lastOpenStatement->get();
+        $openSql = $this->lastOpenStatementSql;
+        $this->lastOpenStatement = null;
+        $this->lastOpenStatementSql = null;
+
+        if ($stmt instanceof \PDOStatement) {
+            $this->logger?->warning('Closing pending cursor before {operation}: {sql}', [
+                'operation' => $nextOperation,
+                'sql' => $openSql,
+            ]);
+
+            try {
+                $stmt->closeCursor();
+            } catch (\Throwable) {
+                // Best-effort cursor release
+            }
+        }
+    }
+
+    private function notifyQueryError(string $sql, array $params, float $timeMs, \Throwable $error): void
+    {
+        if ($this->instrumentation instanceof OrmQueryErrorInstrumentationInterface) {
+            $this->instrumentation->onQueryError($sql, $params, $this->config['dbname'], $timeMs, $error);
+        }
+    }
+
+    private function handlePdoException(\PDOException $e, ?string $failedSql = null): never
     {
         $sqlState = $e->getCode();
 
@@ -626,8 +816,22 @@ class ConnectionManager implements ConnectionManagerInterface
                 'Connection to Sybase ASE was lost: ' . $e->getMessage(),
                 0,
                 $e,
-                (string) $sqlState,
+                is_string($sqlState) ? $sqlState : null,
             );
+        }
+
+        if ($this->isResultsPendingError($e)) {
+            $openSql = $this->lastOpenStatementSql;
+            $details = sprintf(
+                'Pending unread results on connection "%s": read all rows or call closeCursor() before executing "%s".',
+                $this->config['dbname'],
+                $failedSql ?? 'next operation',
+            );
+            if ($openSql !== null) {
+                $details .= sprintf(' Previous open query: "%s".', mb_substr($openSql, 0, 120));
+            }
+
+            throw new ResultsPendingException($details, $failedSql, $openSql, $e);
         }
 
         // Para errores no relacionados con la conexión (syntax error, constraint violation, etc.)
@@ -636,6 +840,21 @@ class ConnectionManager implements ConnectionManagerInterface
             0,
             $e,
         );
+    }
+
+    private function isResultsPendingError(\PDOException $e): bool
+    {
+        if ((string) $e->getCode() === '20019') {
+            return true;
+        }
+
+        if (isset($e->errorInfo[1]) && (int) $e->errorInfo[1] === 20019) {
+            return true;
+        }
+
+        $message = strtolower($e->getMessage());
+
+        return str_contains($message, '20019') || str_contains($message, 'results pending');
     }
 
     private function isConnectionLostMessage(string $message): bool

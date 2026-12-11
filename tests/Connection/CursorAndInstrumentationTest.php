@@ -1,0 +1,175 @@
+<?php
+
+declare(strict_types=1);
+
+namespace SybaseORM\Tests\Connection;
+
+use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
+use SybaseORM\Connection\ConnectionManager;
+use SybaseORM\Connection\RetryConnectionManager;
+use SybaseORM\Exception\ResultsPendingException;
+use SybaseORM\Instrumentation\InstrumentationCollector;
+
+final class CursorAndInstrumentationTest extends TestCase
+{
+    public function testFetchHelpersAlwaysCloseCursorAndRecordTotalTime(): void
+    {
+        $stmt = $this->createMock(\PDOStatement::class);
+        $stmt->expects($this->exactly(3))->method('execute')->willReturn(true);
+        $stmt->expects($this->once())->method('fetch')->with(\PDO::FETCH_ASSOC)->willReturn(['id' => 1, 'name' => 'Ana']);
+        $stmt->expects($this->once())->method('fetchAll')->with(\PDO::FETCH_ASSOC)->willReturn([['id' => 1], ['id' => 2]]);
+        $stmt->expects($this->once())->method('fetchColumn')->willReturn(42);
+        $stmt->expects($this->exactly(3))->method('closeCursor')->willReturn(true);
+
+        $pdo = $this->createMock(\PDO::class);
+        $pdo->method('prepare')->willReturn($stmt);
+
+        $collector = new InstrumentationCollector();
+        $cm = $this->createConnectionManagerWithPdo($pdo, $collector);
+
+        $this->assertSame(['id' => 1, 'name' => 'Ana'], $cm->fetchAssociative('SELECT id, name FROM users'));
+        $this->assertSame([['id' => 1], ['id' => 2]], $cm->fetchAllAssociative('SELECT id FROM users'));
+        $this->assertSame(42, $cm->fetchOne('SELECT COUNT(*) FROM users'));
+
+        $this->assertSame(3, $collector->getQueryCount());
+        foreach ($collector->getQueries() as $query) {
+            $this->assertNotNull($query['time_ms']);
+        }
+    }
+
+    public function testIterateAssociativeClosesCursorOnEarlyBreak(): void
+    {
+        $stmt = $this->createMock(\PDOStatement::class);
+        $stmt->method('execute')->willReturn(true);
+        $stmt->method('fetch')->willReturnOnConsecutiveCalls(['id' => 1], ['id' => 2]);
+        $stmt->expects($this->once())->method('closeCursor')->willReturn(true);
+
+        $pdo = $this->createMock(\PDO::class);
+        $pdo->method('prepare')->willReturn($stmt);
+
+        $cm = $this->createConnectionManagerWithPdo($pdo);
+
+        foreach ($cm->iterateAssociative('SELECT id FROM users') as $row) {
+            $this->assertSame(1, $row['id']);
+            break;
+        }
+    }
+
+    public function testPendingCursorGuardClosesOpenStatementAndLogsWarning(): void
+    {
+        $stmt = $this->createMock(\PDOStatement::class);
+        $stmt->method('execute')->willReturn(true);
+        $stmt->expects($this->once())->method('closeCursor')->willReturn(true);
+
+        $pdo = $this->createMock(\PDO::class);
+        $pdo->method('prepare')->willReturn($stmt);
+        $pdo->expects($this->once())->method('beginTransaction')->willReturn(true);
+
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->once())
+            ->method('warning')
+            ->with(
+                'Closing pending cursor before {operation}: {sql}',
+                $this->callback(fn(array $ctx): bool => $ctx['operation'] === 'beginTransaction' && $ctx['sql'] === 'SELECT * FROM plaza'),
+            );
+
+        $cm = $this->createConnectionManagerWithPdo($pdo, logger: $logger);
+
+        // Keep $openStmt in scope so WeakReference remains alive
+        $openStmt = $cm->executeQuery('SELECT * FROM plaza');
+        $this->assertSame('SELECT * FROM plaza', $cm->getLastOpenStatementSql());
+
+        $cm->beginTransaction();
+        $this->assertNull($cm->getLastOpenStatementSql());
+        unset($openStmt);
+    }
+
+    public function testHandlePdoExceptionThrowsResultsPendingExceptionOn20019(): void
+    {
+        $pdoException = new \PDOException('SQLSTATE[HY000]: General error: 20019 Changed database context to \'aabdd02\'. [20019] (severity 7)');
+        $pdoException->errorInfo = ['HY000', 20019, 'Attempt to initiate a new Adaptive Server operation with results pending'];
+
+        $pdo = $this->createMock(\PDO::class);
+        $pdo->method('beginTransaction')->willThrowException($pdoException);
+
+        $collector = new InstrumentationCollector();
+        $cm = $this->createConnectionManagerWithPdo($pdo, $collector);
+
+        try {
+            $cm->beginTransaction();
+            $this->fail('Expected ResultsPendingException');
+        } catch (ResultsPendingException $e) {
+            $this->assertStringContainsString('Pending unread results on connection "test_db"', $e->getMessage());
+            $this->assertStringContainsString('closeCursor()', $e->getMessage());
+            $this->assertSame('BEGIN TRANSACTION', $e->failedSql);
+            $this->assertSame($pdoException, $e->getPrevious());
+        }
+
+        $this->assertSame(1, $collector->getErrorCount());
+        $errors = $collector->getErrors();
+        $this->assertSame('BEGIN TRANSACTION', $errors[0]['sql']);
+        $this->assertSame(\PDOException::class, $errors[0]['exception_class']);
+        $this->assertSame(1, $collector->getStats()['error_count']);
+
+        $collector->reset();
+        $this->assertSame(0, $collector->getErrorCount());
+    }
+
+    public function testInstrumentationCollectorRecordsFailedExecuteQuery(): void
+    {
+        $stmt = $this->createMock(\PDOStatement::class);
+        $stmt->method('execute')->willThrowException(new \PDOException('Invalid column name'));
+
+        $pdo = $this->createMock(\PDO::class);
+        $pdo->method('prepare')->willReturn($stmt);
+
+        $collector = new InstrumentationCollector();
+        $cm = $this->createConnectionManagerWithPdo($pdo, $collector);
+
+        try {
+            $cm->executeQuery('SELECT bad_col FROM users');
+            $this->fail('Expected PersistenceException');
+        } catch (\Throwable) {
+            // expected
+        }
+
+        $this->assertSame(1, $collector->getQueryCount());
+        $this->assertNotNull($collector->getQueries()[0]['time_ms']);
+        $this->assertSame(1, $collector->getErrorCount());
+        $this->assertSame('SELECT bad_col FROM users', $collector->getErrors()[0]['sql']);
+    }
+
+    public function testRetryConnectionManagerDelegatesFetchHelpers(): void
+    {
+        $stmt = $this->createMock(\PDOStatement::class);
+        $stmt->method('execute')->willReturn(true);
+        $stmt->method('fetch')->willReturn(['id' => 9]);
+        $stmt->method('closeCursor')->willReturn(true);
+
+        $pdo = $this->createMock(\PDO::class);
+        $pdo->method('prepare')->willReturn($stmt);
+
+        $inner = $this->createConnectionManagerWithPdo($pdo);
+        $retry = new RetryConnectionManager($inner);
+
+        $this->assertSame(['id' => 9], $retry->fetchAssociative('SELECT id FROM users'));
+    }
+
+    private function createConnectionManagerWithPdo(
+        \PDO $pdo,
+        ?InstrumentationCollector $collector = null,
+        ?LoggerInterface $logger = null,
+    ): ConnectionManager {
+        $cm = new ConnectionManager(
+            ['dbname' => 'test_db', 'charset_conversion' => false],
+            $logger,
+            $collector,
+        );
+
+        $prop = new \ReflectionProperty(ConnectionManager::class, 'connection');
+        $prop->setValue($cm, $pdo);
+
+        return $cm;
+    }
+}
