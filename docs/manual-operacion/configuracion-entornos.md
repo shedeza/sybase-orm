@@ -266,7 +266,32 @@ $readEm = OrmFactory::create($readConfig, $logger);
 | `persistent` | `bool` | `false` | `false` | `true` |
 | `charset_conversion` | `bool` | `false` | `true` | `true` |
 | `read_only` | `bool` | `false` | `false` | Según uso |
+| `strict_cursors` | `bool` | `true` | `true` | `false` |
 | `charset` | `string` | `UTF-8` | `UTF-8` | `UTF-8` |
+
+### Modo Estricto de Cursores (`strict_cursors`)
+
+Bajo `pdo_dblib`, ejecutar una segunda consulta (`executeQuery()`) mientras la anterior sigue a mitad de un `fetch()` trunca silenciosamente la primera. En desarrollo y pruebas se recomienda activar `strict_cursors` para lanzar `NestedQueryException` de forma inmediata en lugar de registrar solo un `error` en el log:
+
+```text
+# Vía URL de conexión:
+DATABASE_SYBASE_URL="sybase://user:pass@host:5000/mydb?strict_cursors=true"
+```
+
+```yaml
+# config/packages/sybase_orm.yaml (Symfony)
+when@dev:
+    sybase_orm:
+        connections:
+            default:
+                strict_cursors: true
+
+when@test:
+    sybase_orm:
+        connections:
+            default:
+                strict_cursors: true
+```
 
 | Opción `OrmFactory` | Tipo | Dev | Staging | Producción |
 |---------------------|------|-----|---------|------------|

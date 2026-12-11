@@ -26,7 +26,7 @@ final class ConnectionUrlParser
      * @param string $url URL de conexión (e.g. "sybase://sa:secret@host:5000/mydb?charset=UTF-8")
      *
      * @throws \InvalidArgumentException Si la URL no es válida o no tiene el formato esperado.
-     * @return array{host: string, port: int, dbname: string, username: string, password: string, charset: string, persistent: bool, charset_conversion: bool, read_only: bool}
+     * @return array{host: string, port: int, dbname: string, username: string, password: string, charset: string, persistent: bool, charset_conversion: bool, read_only: bool, strict_cursors: bool}
      */
     public static function parse(string $url): array
     {
@@ -81,7 +81,7 @@ final class ConnectionUrlParser
             );
         }
 
-        // Parsear query string para opciones adicionales (charset, persistent, charset_conversion, read_only)
+        // Parsear query string para opciones adicionales (charset, persistent, charset_conversion, read_only, strict_cursors)
         $queryParams = [];
         if (isset($parts['query'])) {
             parse_str($parts['query'], $queryParams);
@@ -91,6 +91,7 @@ final class ConnectionUrlParser
         $persistent = filter_var($queryParams['persistent'] ?? false, FILTER_VALIDATE_BOOLEAN);
         $charsetConversion = filter_var($queryParams['charset_conversion'] ?? false, FILTER_VALIDATE_BOOLEAN);
         $readOnly = filter_var($queryParams['read_only'] ?? false, FILTER_VALIDATE_BOOLEAN);
+        $strictCursors = filter_var($queryParams['strict_cursors'] ?? false, FILTER_VALIDATE_BOOLEAN);
 
         return [
             'host' => $host,
@@ -102,13 +103,14 @@ final class ConnectionUrlParser
             'persistent' => $persistent,
             'charset_conversion' => $charsetConversion,
             'read_only' => $readOnly,
+            'strict_cursors' => $strictCursors,
         ];
     }
 
     /**
      * Builds a connection URL from a config array (inverse of parse).
      *
-     * @param array{host?: string, port?: int, dbname?: string, username?: string, password?: string, charset?: string, persistent?: bool, charset_conversion?: bool, read_only?: bool} $config
+     * @param array{host?: string, port?: int, dbname?: string, username?: string, password?: string, charset?: string, persistent?: bool, charset_conversion?: bool, read_only?: bool, strict_cursors?: bool} $config
      */
     public static function build(array $config): string
     {
@@ -134,6 +136,9 @@ final class ConnectionUrlParser
         }
         if (!empty($config['read_only'])) {
             $queryParams['read_only'] = 'true';
+        }
+        if (!empty($config['strict_cursors'])) {
+            $queryParams['strict_cursors'] = 'true';
         }
 
         if ($queryParams !== []) {

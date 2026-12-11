@@ -7,7 +7,10 @@ namespace SybaseORM\Tests\Connection;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use SybaseORM\Connection\ConnectionManager;
+use SybaseORM\Connection\ConnectionManagerInterface;
+use SybaseORM\Connection\ConnectionUrlParser;
 use SybaseORM\Connection\CursorTrackingStatement;
+use SybaseORM\Connection\DelegatingConnectionManagerTrait;
 use SybaseORM\Connection\RetryConnectionManager;
 use SybaseORM\Exception\NestedQueryException;
 use SybaseORM\Exception\ResultsPendingException;
@@ -249,6 +252,44 @@ final class CursorAndInstrumentationTest extends TestCase
         $rows = $cm->fetchAllAssociative('SELECT id FROM items');
         $this->assertCount(3, $rows);
         $this->assertSame(3, $collector->getQueries()[0]['row_count'] ?? null);
+    }
+
+    public function testConnectionUrlParserParsesAndBuildsStrictCursors(): void
+    {
+        $parsed = ConnectionUrlParser::parse('sybase://sa:secret@localhost:5000/aabdd02?read_only=true&strict_cursors=true');
+        $this->assertTrue($parsed['read_only']);
+        $this->assertTrue($parsed['strict_cursors']);
+
+        $cm = new ConnectionManager($parsed);
+        $this->assertTrue($cm->getConfigSafe()['strict_cursors']);
+
+        $url = ConnectionUrlParser::build($parsed);
+        $this->assertStringContainsString('read_only=true', $url);
+        $this->assertStringContainsString('strict_cursors=true', $url);
+
+        $defaultParsed = ConnectionUrlParser::parse('sybase://sa:secret@localhost:5000/aabdd02');
+        $this->assertFalse($defaultParsed['strict_cursors']);
+    }
+
+    public function testDelegatingConnectionManagerTraitForwardsFetchMethods(): void
+    {
+        $inner = $this->createMock(ConnectionManagerInterface::class);
+        $inner->expects($this->once())->method('fetchAssociative')->with('SELECT 1', [])->willReturn(['uno' => 1]);
+        $inner->expects($this->once())->method('fetchOne')->with('SELECT 1', [])->willReturn(1);
+
+        $decorator = new class ($inner) implements ConnectionManagerInterface {
+            use DelegatingConnectionManagerTrait;
+
+            public function __construct(private readonly ConnectionManagerInterface $inner) {}
+
+            protected function getWrappedConnection(): ConnectionManagerInterface
+            {
+                return $this->inner;
+            }
+        };
+
+        $this->assertSame(['uno' => 1], $decorator->fetchAssociative('SELECT 1'));
+        $this->assertSame(1, $decorator->fetchOne('SELECT 1'));
     }
 
     private function createConnectionManagerWithPdo(

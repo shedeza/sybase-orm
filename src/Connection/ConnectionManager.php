@@ -1153,6 +1153,7 @@ class ConnectionManager implements FetchableConnectionInterface
         $safe = $this->config;
         $safe['password'] = '***';
         $safe['read_only'] = $this->readOnly;
+        $safe['strict_cursors'] = $this->strictCursors;
 
         return $safe;
     }
